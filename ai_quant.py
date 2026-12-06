@@ -551,6 +551,17 @@ def fut_db(path=fut_DB):
     c.execute('PRAGMA journal_mode=WAL')
     c.execute('PRAGMA busy_timeout=30000')
     c.executescript('CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);\n    CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, observed TEXT NOT NULL, payload TEXT NOT NULL);\n    CREATE TABLE IF NOT EXISTS signals(symbol TEXT,bar TEXT,rule TEXT,observed TEXT,status TEXT,detail TEXT,PRIMARY KEY(symbol,bar,rule));')
+    # Separate forward-only reference ledger; never infer earlier buys from old WAIT rows.
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS model_trades (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL,
+        family TEXT NOT NULL, category TEXT NOT NULL,
+        entry_time TEXT NOT NULL, entry_bar TEXT NOT NULL, entry_price REAL NOT NULL,
+        exit_time TEXT, exit_bar TEXT, exit_price REAL,
+        entry_reason TEXT, exit_reason TEXT, rule TEXT NOT NULL,
+        UNIQUE(symbol,entry_bar,rule));
+    CREATE UNIQUE INDEX IF NOT EXISTS model_one_open_family ON model_trades(family) WHERE exit_time IS NULL;
+    """)
     c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', ('rule', fut_RULE_ID))
     if c.execute("SELECT v FROM meta WHERE k='rule'").fetchone()[0] != fut_RULE_ID:
         c.close()
@@ -736,9 +747,48 @@ def fut_select_candidates(snap):
             cats[r['category']] = cats.get(r['category'], 0) + 1
     snap['selected'] = selected
 
+def fut_record_model_trades(c, snap, fresh):
+    """Forward-only research ledger, not fills. Reference is the observed closed-bar
+    price, not an executable dated contract. Caller owns the snapshot transaction.
+    Only newly observed, non-conflicting, fresh decisions may change positions.
+    """
+    observed = fut_utc(snap['observed'])
+    bysym = {r['symbol']: r for r in snap['records']}
+    def valid(r):
+        if not r or r['symbol'] not in fresh or r.get('revision_conflict'): return False
+        try:
+            age = observed - fut_utc(r['bar'])
+            px = float(r['price'])
+            return bool(pd.Timedelta(seconds=fut_R.lag_seconds) <= age <= pd.Timedelta(minutes=fut_R.stale_minutes) and math.isfinite(px) and px > 0)
+        except (ValueError, TypeError, KeyError): return False
+    actions = {}
+    # Existing positions exit only on their own fresh EXIT WATCH signal; WAIT is not SELL.
+    for p in rows(c, 'SELECT * FROM model_trades WHERE exit_time IS NULL ORDER BY id'):
+        r = bysym.get(p['symbol'])
+        if valid(r) and r['status'] == 'EXIT WATCH' and fut_utc(r['bar']) > fut_utc(p['entry_bar']) and observed > fut_utc(p['entry_time']):
+            c.execute('UPDATE model_trades SET exit_time=?,exit_bar=?,exit_price=?,exit_reason=? WHERE id=? AND exit_time IS NULL', (observed.isoformat(),r['bar'],float(r['price']),r['reason'],p['id']))
+            actions[p['symbol']] = 'SELL'
+    held = rows(c, 'SELECT * FROM model_trades WHERE exit_time IS NULL')
+    families = {p['family'] for p in held}
+    cats = {}
+    for p in held: cats[p['category']] = cats.get(p['category'],0)+1
+    # Do not replace an exited family with its micro/standard twin on the same scan.
+    exited = {bysym[s]['family'] for s,a in actions.items() if a=='SELL'}
+    if snap.get('coverage_pass'):
+        for sym in snap.get('selected',[]):
+            r = bysym.get(sym)
+            if not valid(r) or r['status'] != 'BUY SETUP' or r['family'] in families|exited or len(families)>=fut_R.max_candidates or cats.get(r['category'],0)>=fut_R.max_category: continue
+            c.execute('INSERT INTO model_trades(symbol,family,category,entry_time,entry_bar,entry_price,entry_reason,rule) VALUES(?,?,?,?,?,?,?,?)', (sym,r['family'],r['category'],observed.isoformat(),r['bar'],float(r['price']),r['reason'],fut_RULE_ID))
+            families.add(r['family']); cats[r['category']]=cats.get(r['category'],0)+1; actions[sym]='BUY'
+    active = {p['symbol'] for p in rows(c,'SELECT symbol FROM model_trades WHERE exit_time IS NULL')}
+    for r in snap['records']:
+        r['model_action']=actions.get(r['symbol'],'HOLD' if r['symbol'] in active else 'WAIT')
+    snap['model_actions']=actions
+
 def fut_store_snapshot(c, snap):
     c.execute('BEGIN IMMEDIATE')
     try:
+        fresh = set()
         for r in snap['records']:
             if 'bar' not in r or r['status'] in ('STALE / CLOSED', 'NO DATA', 'WARMUP'):
                 continue
@@ -750,12 +800,15 @@ def fut_store_snapshot(c, snap):
                     r['reason'] = prior['detail'] + ' | First observed decision; revised data did not overwrite it'
                     r['revision_conflict'] = True
             else:
+                last = c.execute('SELECT max(bar) FROM signals WHERE symbol=? AND rule=?',(r['symbol'],fut_RULE_ID)).fetchone()[0]
+                if last is None or fut_utc(r['bar']) > fut_utc(last): fresh.add(r['symbol'])
                 c.execute('INSERT INTO signals VALUES(?,?,?,?,?,?)', (r['symbol'], r['bar'], fut_RULE_ID, snap['observed'], r['status'], r['reason']))
         fut_select_candidates(snap)
         for r in snap['records']:
             if r.get('revision_conflict') and r['selected']:
                 r['selected'] = False
                 snap['selected'].remove(r['symbol'])
+        fut_record_model_trades(c, snap, fresh)
         c.execute('INSERT INTO snapshots(observed,payload) VALUES(?,?)', (snap['observed'], json.dumps(snap, allow_nan=False)))
         c.execute('COMMIT')
     except BaseException:
@@ -923,14 +976,60 @@ class BrowserScans:
             with self.lock:
                 self.status[mode].update(state=state,message=message,finished=iso(utc())); self.active=None
 
-# ===== Streamlit dashboard =====
-def _table(st, records, cols=None):
-    df=records if isinstance(records,pd.DataFrame) else pd.DataFrame(records)
-    if df.empty:
-        st.caption('No records yet.')
+# ===== Simple Central Time dashboard =====
+CENTRAL = 'America/Chicago'
+
+def ct_display(value):
+    if value is None or value == '': return ''
+    try:
+        t = pd.Timestamp(value)
+        if pd.isna(t): return ''
+        if t.tzinfo is None: return str(value)  # dates, not instants
+        return t.tz_convert(CENTRAL).strftime('%m/%d/%Y %I:%M:%S %p %Z')
+    except (ValueError, TypeError, OverflowError): return str(value)
+
+def ct_text(value):
+    return re.sub(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:\+00:00|Z)',lambda m:ct_display(m.group()),str(value))
+
+def display_frame(records, mapping=None, time_columns=()):
+    df = records.copy() if isinstance(records,pd.DataFrame) else pd.DataFrame(records)
+    if mapping is not None: df=df.reindex(columns=list(mapping))
+    for k in time_columns:
+        if k in df: df[k]=df[k].map(ct_display)
+    if mapping is not None: df=df.rename(columns=mapping)
+    return df
+
+def _table(st, records, cols=None, time_columns=(), mapping=None):
+    df=display_frame(records,mapping or ({k:k for k in cols} if cols else None),time_columns)
+    if df.empty: st.caption('No records yet.')
+    else: st.dataframe(df,hide_index=True,use_container_width=True)
+    return df
+
+def trade_ledger(c, futures=False):
+    """One row per position/trade, with actual stock paper fills or futures references."""
+    if futures:
+        records=rows(c,'SELECT symbol,entry_time,entry_price,exit_time,exit_price,exit_reason FROM model_trades ORDER BY entry_time DESC,id DESC')
     else:
-        if cols: df=df[[c for c in cols if c in df.columns]]
+        records=rows(c,'SELECT symbol,qty,entry_time,entry AS entry_price,exit_time,exit AS exit_price,pnl,reason AS exit_reason FROM trades UNION ALL SELECT symbol,qty,entry_time,entry AS entry_price,NULL,NULL,NULL,NULL FROM positions ORDER BY entry_time DESC')
+    for r in records:
+        r['status']='CLOSED' if r['exit_time'] else 'OPEN'
+        r['return_pct']=round((r['exit_price']/r['entry_price']-1)*100,4) if r['exit_price'] is not None else None
+    keys={'symbol':'Ticker','status':'Status'}
+    if not futures: keys['qty']='Shares'
+    keys.update({'entry_time':'Buy Date & Time (CT)','entry_price':'Buy Price','exit_time':'Sell Date & Time (CT)','exit_price':'Sell Price','return_pct':'Price Return (%)'})
+    if not futures: keys['pnl']='Net P&L ($)'
+    keys['exit_reason']='Exit Reason'
+    return display_frame(records,keys,('entry_time','exit_time'))
+
+def show_ledger(st,c,futures=False):
+    st.subheader('BUY / SELL Trade Ledger')
+    if futures: st.caption('Model reference trades only. Date/time is when the model observed a new signal; price is that completed candle’s close. No contract fills, margin, multiplier, rollover adjustment or trading costs.')
+    else: st.caption('Simulated stock fills including modeled slippage; net P&L includes modeled fees.')
+    df=trade_ledger(c,futures)
+    if df.empty: st.info('No trades recorded yet. WAIT does not create a trade. New trades will appear when the model qualifies an entry.')
+    else:
         st.dataframe(df,hide_index=True,use_container_width=True)
+        st.download_button('Download trade ledger',df.to_csv(index=False),('futures' if futures else 'stocks')+'_trade_ledger_CT.csv',key='ledger_'+str(futures))
     return df
 
 def show_stocks(st,path):
@@ -940,18 +1039,14 @@ def show_stocks(st,path):
         a,b,d,e=st.columns(4)
         a.metric('Paper account value',f'${n[0]["equity"]:,.2f}' if n else f'${cash:,.2f}' if not p else 'Unmarked')
         b.metric('Cash',f'${cash:,.2f}'); d.metric('Open positions',f'{len(p)}/{R.max_positions}'); e.metric('New entries','PAUSED' if get(c,'paused')=='1' else 'Enabled')
-        if n: st.caption('Last complete simulated valuation: '+n[0]['time'])
-        x,y=st.columns(2)
+        if n: st.caption('Last valuation: '+ct_display(n[0]['time']))
         if get(c,'paused')=='1':
-            if x.button('Enable simulated buys',key='web_stock_enable',help='Local paper orders only. No IBKR orders.'):
+            if st.button('Enable simulated buys',key='web_stock_enable'):
                 pause(c,False); st.rerun()
-        else:
-            if x.button('Pause simulated buys',key='web_stock_pause'):
-                pause(c,True); st.rerun()
-        y.caption('Protective exits remain enabled on subsequent eligible scans. No trade is forced.')
-        if not stock_window(utc()): st.info('Stocks are outside the current decision window. You can scan historical completed data, but no new paper trades are processed.')
-        st.caption('Last paper decision cycle: '+get(c,'last_cycle','Not yet run')+' | '+get(c,'last_status','No cycles yet'))
-        meta=rows(c,'SELECT * FROM rank_meta ORDER BY day DESC LIMIT 1')
+        elif st.button('Pause simulated buys',key='web_stock_pause'):
+            pause(c,True); st.rerun()
+        if not stock_window(utc()): st.info('Stock market closed or outside the decision window. Research only; no new paper fills.')
+        show_ledger(st,c)
         st.subheader('Top 10 stock opportunities')
         prev=None
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_stock_preview'").fetchone():
@@ -959,73 +1054,69 @@ def show_stocks(st,path):
             if r: prev=json.loads(r[0])
         if prev:
             stale=(utc()-utc(prev['bar'])>pd.Timedelta(minutes=R.bar_age_minutes)) or not stock_window(utc())
-            st.caption(f"Completed candle: {prev['bar']} | Daily ranking: {prev['day']} | {'HISTORICAL / STALE' if stale else 'At last scan'}")
-            if stale: st.warning('These are previous research observations, not fresh actionable signals.')
+            st.caption(f"Candle closed: {ct_display(prev['bar'])} | Daily ranking: {prev['day']}")
+            if stale: st.warning('Historical/stale research observations; not live signals.')
+            cols=['Rank','Ticker','Score','Price','Research signal','Reason']
             shortlist=[r for r in prev['records'] if r['Ticker'] in prev['selected']]
-            if shortlist: _table(st,shortlist)
-            else: st.info('No confirmed technical buy setups in the shortlist at the last scan. Cash is allowed.')
-            with st.expander('All evaluated technical setups and reasons',expanded=True): _table(st,prev['records'])
-        else: st.info('Click Start Scan to build the ranking and technical review.')
-        st.subheader('Broad-market daily ranking')
-        if meta:
-            m=meta[0]; st.caption(f"As of {m['day']} | {m['covered']:,}/{m['total']:,} symbols with current daily data | {m['eligible']:,} liquid candidates | Market regime: {'Bullish' if m['regime'] else 'Not bullish'}")
-            if m['day']!=str(previous_complete_day(utc()).date()): st.warning('Daily ranking is from an earlier session. New entries require a current ranking.')
-            _table(st,rows(c,'SELECT rank,symbol,ROUND(score,2) AS score,trend,ROUND(price,2) AS price,ROUND(rs*100,2) AS relative_strength_pct,ROUND(vol*100,2) AS volatility_pct FROM ranks WHERE day=? ORDER BY rank LIMIT 50',(m['day'],)))
-        else: st.caption('Ranking will appear after a successful data scan.')
-        st.subheader('Actual simulated decisions / eligibility')
-        bar=c.execute('SELECT max(bar) FROM candidates').fetchone()[0]
-        if bar:
-            st.caption('Last evaluated paper-entry bar: '+bar)
-            _table(st,rows(c,'SELECT rank,symbol,ROUND(score,2) AS score,sector,status,reason FROM candidates WHERE bar=? ORDER BY rank',(bar,)))
-        else: st.caption('No completed paper decision cycle yet.')
-        with st.expander('Current paper holdings',expanded=True): _table(st,p,['symbol','sector','qty','entry','entry_time','stop','peak','entry_fee','rule_id'])
-        with st.expander('BUY / SELL orders and fills',expanded=True):
-            orders=_table(st,rows(c,'SELECT * FROM orders ORDER BY created DESC LIMIT 500'),['symbol','side','qty','signal_bar','scheduled','status','fill','fill_time','fee','reason'])
-            if not orders.empty: st.download_button('Download order history',orders.to_csv(index=False),'stock_orders.csv',key='web_stock_orders_dl')
-        with st.expander('Closed trades and performance',expanded=True):
+            if shortlist: _table(st,shortlist,cols)
+            else: st.info('No qualified buy setup at the last scan. Cash is allowed.')
+            with st.expander('All evaluated stocks and reasons'): _table(st,prev['records'],cols)
+        else: st.info('Click Start Scan to load stock opportunities.')
+        with st.expander('Current holdings'):
+            _table(st,p,mapping={'symbol':'Ticker','qty':'Shares','entry':'Buy Price','entry_time':'Buy Date & Time (CT)','stop':'Protective Stop','sector':'Sector'},time_columns=('entry_time',))
+        with st.expander('Order history (including pending orders)'):
+            orders=_table(st,rows(c,'SELECT * FROM orders ORDER BY created DESC LIMIT 500'),mapping={'symbol':'Ticker','side':'Action','qty':'Shares','status':'Status','created':'Order Date & Time (CT)','scheduled':'Scheduled Time (CT)','fill':'Fill Price','fill_time':'Fill Date & Time (CT)','reason':'Reason'},time_columns=('created','scheduled','fill_time'))
+            if not orders.empty: st.download_button('Download orders',orders.to_csv(index=False),'stock_orders_CT.csv',key='web_stock_orders_dl')
+        with st.expander('Performance'):
             trades=pd.DataFrame(rows(c,'SELECT * FROM trades ORDER BY exit_time DESC'))
             if not trades.empty:
-                w=trades.pnl>0; gain=trades.pnl[w].sum(); loss=-trades.pnl[trades.pnl<0].sum()
-                a,b,d=st.columns(3); a.metric('Closed trades',len(trades)); b.metric('Realized net P&L',f'${trades.pnl.sum():,.2f}'); d.metric('Win rate',f'{w.mean():.1%}')
-                st.caption('Profit factor: '+(f'{gain/loss:.2f}' if loss>0 else 'Not defined (no losing trades)'))
-                _table(st,trades); st.download_button('Download closed trades',trades.to_csv(index=False),'stock_trades.csv',key='web_stock_trades_dl')
-            else: st.caption('No closed simulated trades yet. No fabricated historical performance.')
+                a,b,d=st.columns(3); a.metric('Closed trades',len(trades)); b.metric('Net realized P&L',f'${trades.pnl.sum():,.2f}'); d.metric('Win rate',f'{(trades.pnl>0).mean():.1%}')
+            else: st.caption('No closed trades yet.')
             nav=pd.DataFrame(rows(c,'SELECT * FROM nav ORDER BY time'))
             if not nav.empty:
-                st.line_chart(nav.assign(time=pd.to_datetime(nav.time,utc=True)).set_index('time').equity)
-                st.download_button('Download valuation history',nav.to_csv(index=False),'stock_equity.csv',key='web_stock_nav_dl')
-        with st.expander('Fixed strategy rules and audit history'):
-            st.caption(f'{R.version} | {RULE_ID} | No automatic optimizer')
-            st.json(dataclasses.asdict(R)); _table(st,rows(c,'SELECT * FROM events ORDER BY id DESC LIMIT 100'))
+                st.line_chart(nav.assign(time=pd.to_datetime(nav.time,utc=True).dt.tz_convert(CENTRAL).dt.tz_localize(None)).set_index('time').equity)
+                st.caption('Chart times: Central Time.')
+                st.download_button('Download valuation history',display_frame(nav,None,('time',)).to_csv(index=False),'stock_equity_CT.csv',key='web_stock_nav_dl')
+        with st.expander('Daily ranking and technical details'):
+            meta=rows(c,'SELECT * FROM rank_meta ORDER BY day DESC LIMIT 1')
+            if meta:
+                m=meta[0]; st.caption(f"As of {m['day']} | {m['covered']:,}/{m['total']:,} symbols | {m['eligible']:,} liquid candidates | Market regime: {'Bullish' if m['regime'] else 'Not bullish'}")
+                _table(st,rows(c,'SELECT rank,symbol,ROUND(score,2) AS score,ROUND(price,4) AS price FROM ranks WHERE day=? ORDER BY rank LIMIT 50',(m['day'],)))
+            bar=c.execute('SELECT max(bar) FROM candidates').fetchone()[0]
+            if bar:
+                st.caption('Last decision candle closed: '+ct_display(utc(bar)+BAR))
+                _table(st,rows(c,'SELECT rank,symbol,ROUND(score,2) AS score,sector,status,reason FROM candidates WHERE bar=? ORDER BY rank',(bar,)))
+            st.caption('Fixed strategy; no automatic optimizer.'); st.json(dataclasses.asdict(R))
     finally: c.close()
 
 def show_futures(st,path):
     c=fut_db(path)
     try:
-        st.caption('Continuous futures research series only: no dated-contract fills, margin accounting or IBKR orders.')
-        a,b,d=st.columns(3); a.metric('Configured symbols',len(fut_PRODUCTS)); b.metric('Underlying markets',len({p[3] for p in fut_PRODUCTS}))
         row=c.execute('SELECT payload FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
-        if not row:
-            d.metric('Qualified setups','—'); st.info('Click Start Scan to load futures data.'); return
-        snap=json.loads(row[0]); d.metric('Qualified at last scan',len(snap['selected']))
-        st.caption(f"Observed: {snap['observed']} | Daily data coverage: {snap['daily_families']}/{snap['total_families']} markets")
-        if utc()-fut_utc(snap['observed'])>pd.Timedelta(minutes=fut_R.stale_minutes): st.warning('Previous research scan is stale; these are not live signals.')
+        snap=json.loads(row[0]) if row else None
+        a,b,d=st.columns(3); a.metric('Markets',len({p[3] for p in fut_PRODUCTS})); b.metric('Open model positions',c.execute('SELECT count(*) FROM model_trades WHERE exit_time IS NULL').fetchone()[0]); d.metric('Qualified setups',len(snap['selected']) if snap else 0)
+        show_ledger(st,c,True)
+        if not snap:
+            st.info('Click Start Scan to load futures data.'); return
+        st.caption(f"Last scan: {ct_display(snap['observed'])} | Coverage: {snap['daily_families']}/{snap['total_families']} markets")
+        if utc()-fut_utc(snap['observed'])>pd.Timedelta(minutes=fut_R.stale_minutes): st.warning('Previous research scan is stale; not live signals.')
         if not snap['coverage_pass']: st.warning('Insufficient daily coverage; new setups are blocked.')
-        df=pd.DataFrame(snap['records']); cols=['rank','symbol','name','category','score','price','daily_bull','hour','four_hour','bar','status','reason','selected']
+        df=pd.DataFrame(snap['records'])
+        if 'model_action' not in df: df['model_action']='—'  # previous release snapshot, no inferred trade
+        mapping={'rank':'Rank','symbol':'Ticker','name':'Market','score':'Score','price':'Price','bar':'Candle Closed (CT)','model_action':'Model Action','status':'Signal','reason':'Reason'}
         st.subheader('Top 10 futures opportunities')
         chosen=df[df.selected].sort_values('rank')
-        if chosen.empty: st.info('No qualified BUY SETUP at the last scan.')
-        else: _table(st,chosen,cols)
+        if chosen.empty: st.info('No qualified buy setup at the last scan.')
+        else: _table(st,chosen,mapping=mapping,time_columns=('bar',))
         st.subheader('All futures markets')
         category=st.selectbox('Category',['All']+sorted(df.category.unique()),key='web_fut_cat')
         shown=df if category=='All' else df[df.category==category]
-        _table(st,shown.sort_values(['rank','symbol'],na_position='last'),cols)
-        st.download_button('Download full futures scan',df.to_csv(index=False),'futures_scan.csv',key='web_fut_dl')
-        with st.expander('Recorded research signal history',expanded=True):
-            hist=_table(st,pd.read_sql_query('SELECT * FROM signals ORDER BY observed DESC,bar DESC LIMIT 500',c))
-            if not hist.empty: st.download_button('Download futures signals',hist.to_csv(index=False),'futures_signals.csv',key='web_fut_hist')
-        with st.expander('Fixed futures research rules'):
-            st.caption(f'{fut_R.version} | {fut_RULE_ID}'); st.json(dataclasses.asdict(fut_R))
+        _table(st,shown.sort_values(['rank','symbol'],na_position='last'),mapping=mapping,time_columns=('bar',))
+        st.download_button('Download scan',display_frame(df,mapping,('bar',)).to_csv(index=False),'futures_scan_CT.csv',key='web_fut_dl')
+        with st.expander('Signal history (including WAIT)'):
+            hist=_table(st,pd.read_sql_query('SELECT symbol,bar,observed,status,detail FROM signals ORDER BY observed DESC,bar DESC LIMIT 500',c),mapping={'symbol':'Ticker','bar':'Candle Closed (CT)','observed':'Scan Date & Time (CT)','status':'Signal','detail':'Reason'},time_columns=('bar','observed'))
+            if not hist.empty: st.download_button('Download signal history',hist.to_csv(index=False),'futures_signals_CT.csv',key='web_fut_hist')
+        with st.expander('Fixed futures research rules'): st.json(dataclasses.asdict(fut_R))
     finally: c.close()
 
 def main():
@@ -1033,10 +1124,10 @@ def main():
     st.set_page_config(page_title='Pinehurst Capital | Quant Research',layout='wide')
     st.title('Pinehurst Capital')
     st.subheader('Institutional Quant Auto-Trader')
-    st.caption('Browser edition • Fixed strategy • Stocks & futures • No broker orders')
+    st.caption('Central Time (CST/CDT) • Fixed strategy • No broker orders')
     st.info('Choose an asset class and click Start Scan. No terminal or separate worker is required.')
     with st.expander('Important: research, simulation and storage'):
-        st.write('Stock trades are forward paper simulations, not live trades or a historical backtest. Futures are research signals only. Automatic scanning works while an active Streamlit session requests scans; it is not unattended 24/7 trading. Keep this app private because the server database is shared across viewers. Community Cloud storage is not guaranteed to survive redeployment or restart; export your history regularly. Yahoo coverage and strategy profitability are not guaranteed.')
+        st.write('Stock trades are forward paper simulations, not live trades or a historical backtest. Futures record forward-only model reference trades, not actual or executable contract fills. Continuous prices can change at rollover; returns are unlevered price changes, not futures account returns. Automatic scanning works while an active Streamlit session requests scans; it is not unattended 24/7 trading. Keep this app private because the server database is shared across viewers. Community Cloud storage is not guaranteed to survive redeployment or restart; export your history regularly. Yahoo coverage and strategy profitability are not guaranteed.')
     @st.cache_resource(show_spinner=False)
     def scans(): return BrowserScans()
     manager=scans()
@@ -1052,12 +1143,12 @@ def main():
         elif auto and st.session_state.get('web_armed_'+mode,False):
             manager.request(mode,automatic=True)
         status,active=manager.snapshot(mode)
-        if status['state']=='Scanning': st.info('Scanning — '+status['message'])
-        elif status['state']=='Error': st.error('Scan failed — '+status['message'])
-        elif status['state']=='Complete': st.success(status['message'])
-        else: st.caption(status['message'])
+        if status['state']=='Scanning': st.info('Scanning — '+ct_text(status['message']))
+        elif status['state']=='Error': st.error('Scan failed — '+ct_text(status['message']))
+        elif status['state']=='Complete': st.success(ct_text(status['message']))
+        else: st.caption(ct_text(status['message']))
         if active and active!=mode: st.caption(f'{active} scan is running; the server processes one scan at a time.')
-        if status['finished']: st.caption('Last scan finished: '+status['finished'])
+        if status['finished']: st.caption('Last scan finished: '+ct_display(status['finished']))
         try:
             if mode=='Stocks': show_stocks(st,manager.stock_path)
             else: show_futures(st,manager.futures_path)
