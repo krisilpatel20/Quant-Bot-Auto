@@ -521,7 +521,7 @@ def ibkr_readonly(host='127.0.0.1',port=7497,client_id=181):
         return {'accounts':ib.managedAccounts(),'positions':[dict(account=p.account,symbol=p.contract.symbol,qty=float(p.position),cost=float(p.avgCost)) for p in ib.positions()]}
     finally: ib.disconnect()
 
-def render_dashboard(st,path=DB_PATH):
+def _render_stocks_dashboard(st,path=DB_PATH):
     st.header('Institutional Quant Auto-Trader'); st.caption('Fixed-version long-only research engine • LOCAL simulated orders only • IBKR read-only')
     st.warning('Research configuration, not a validated profitable strategy. Orders are simulated, not sent to IBKR. Start the independent worker on the same durable database. Entry pause is ON on a fresh database.')
     try: c=db(path)
@@ -560,6 +560,15 @@ def render_dashboard(st,path=DB_PATH):
                 except Exception as e: st.error(str(e))
         if st.button('Refresh monitor',key='pqat_refresh'): st.rerun()
     finally: c.close()
+
+def render_dashboard(st,path=DB_PATH):
+    """Choose asset class without changing the equity strategy or database."""
+    mode=st.radio('Auto-Trader asset class', ['Stocks','Futures'],horizontal=True,key='pqat_asset_class')
+    if mode=='Stocks':
+        _render_stocks_dashboard(st,path)
+    else:
+        from pinehurst_futures import render_dashboard as futures_dashboard
+        futures_dashboard(st)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); p.add_argument('command',choices=['rank','once','run','pause','resume','status']); p.add_argument('--db',default=str(DB_PATH)); p.add_argument('--universe',help='Optional CSV with symbol column; no silent fallback'); p.add_argument('--confirm-local-simulation',action='store_true'); args=p.parse_args(); c=db(args.db)
