@@ -927,14 +927,183 @@ def browser_futures_scan(path=fut_DB):
     finally:
         c.close()
 
+# ===== Independent, forward-only intraday futures research =====
+@dataclasses.dataclass(frozen=True)
+class FastFuturesRules:
+    version: str = 'PINEHURST-FUTURES-INTRADAY-1.0'
+    bar_minutes: int = 5
+    confirmation: int = 2
+    min_history: int = 100
+    observation_lag_seconds: int = 45
+    max_age_minutes: int = 7
+    max_positions: int = 5
+    max_category: int = 2
+    min_target_pct: float = .004
+    min_stop_pct: float = .0025
+    stop_atr: float = 1.0
+    reward_risk: float = 1.6
+    max_extension_atr: float = 2.0
+    max_hold_minutes: int = 60
+    min_normal_hold_minutes: int = 10
+    cooldown_minutes: int = 10
+    round_trip_cost_bps: float = 10.0
+
+FAST = FastFuturesRules()
+FAST_ID = hashlib.sha256(json.dumps([dataclasses.asdict(FAST),fut_PRODUCTS],sort_keys=True).encode()).hexdigest()[:16]
+FAST_DB = Path(os.getenv('PINEHURST_INTRADAY_FUTURES_DB',str(Path.home()/'.pinehurst_autotrader'/'futures_intraday_v1.sqlite3'))).expanduser()
+FAST_BAR = pd.Timedelta(minutes=5)
+
+def fast_db(path=FAST_DB):
+    path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
+    c=sqlite3.connect(path,timeout=30,isolation_level=None); c.row_factory=sqlite3.Row
+    c.execute('PRAGMA journal_mode=WAL'); c.execute('PRAGMA busy_timeout=30000')
+    c.executescript('''CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);
+    CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY,observed TEXT NOT NULL,payload TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS decisions(symbol TEXT,bar TEXT,observed TEXT,action TEXT,reason TEXT,PRIMARY KEY(symbol,bar));
+    CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY,symbol TEXT NOT NULL,family TEXT NOT NULL,category TEXT NOT NULL,entry_time TEXT NOT NULL,entry_bar TEXT NOT NULL,entry_price REAL NOT NULL,stop REAL NOT NULL,target REAL NOT NULL,entry_reason TEXT NOT NULL,exit_time TEXT,exit_bar TEXT,exit_price REAL,exit_reason TEXT,UNIQUE(symbol,entry_bar));
+    CREATE UNIQUE INDEX IF NOT EXISTS one_open_family ON trades(family) WHERE exit_time IS NULL;''')
+    c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('rule',FAST_ID))
+    if c.execute("SELECT v FROM meta WHERE k='rule'").fetchone()[0]!=FAST_ID:
+        c.close(); raise RuntimeError('Intraday strategy changed; use a new database to preserve the old ledger.')
+    return c
+
+def fast_clean(d,t):
+    if d is None or d.empty or not set(fut_COLS).issubset(d.columns): return pd.DataFrame(columns=fut_COLS)
+    d=d[fut_COLS].copy(); idx=pd.DatetimeIndex(d.index)
+    if idx.tz is None: return pd.DataFrame(columns=fut_COLS)
+    d.index=idx.tz_convert('UTC'); d=d.loc[(d.index+FAST_BAR<=utc(t)-pd.Timedelta(seconds=FAST.observation_lag_seconds))&(d.index==d.index.floor('5min'))]
+    d=d[~d.index.duplicated(keep='first')].sort_index().replace([np.inf,-np.inf],np.nan).dropna()
+    return d.loc[(d[fut_COLS[:4]]>0).all(axis=1)&(d.volume>=0)&(d.high>=d[['open','close','low']].max(axis=1))&(d.low<=d[['open','close','high']].min(axis=1))]
+
+def fast_features(raw,t):
+    d=fast_clean(raw,t)
+    if d.empty: return dict(status='NO DATA',reason='No completed 5-minute data from Yahoo',fresh=False)
+    end=d.index[-1]+FAST_BAR; p=d.close; px=float(p.iloc[-1]); base=dict(bar=end.isoformat(),price=px,fresh=False)
+    if utc(t)-end>pd.Timedelta(minutes=FAST.max_age_minutes): return dict(base,status='STALE / CLOSED',reason='No fresh 5-minute candle; exchange closed or feed delayed')
+    if len(d)<FAST.min_history: return dict(base,status='WARMUP',reason='Insufficient completed 5-minute history')
+    tr=pd.concat([d.high-d.low,(d.high-p.shift()).abs(),(d.low-p.shift()).abs()],axis=1).max(axis=1)
+    atr=tr.ewm(alpha=1/14,adjust=False).mean(); a=float(atr.iloc[-1])
+    if not math.isfinite(a) or a<=0: return dict(base,status='WAIT',reason='Invalid volatility estimate')
+    if (((d.open-p.shift()).abs()>8*atr.shift())&((d.open/p.shift()-1).abs()>.02)).tail(12).any():
+        return dict(base,status='REVIEW',reason='Possible contract roll or large gap; no reference execution')
+    base.update(fresh=True,atr=a)
+    e9=p.ewm(span=9,adjust=False).mean(); e21=p.ewm(span=21,adjust=False).mean()
+    weak=bool(((p<e9)&(e9.diff()<0)).tail(2).all())
+    base['weak']=weak
+    if not (d.index[-6:].to_series().diff().iloc[1:]==FAST_BAR).all():
+        return dict(base,status='WAIT',reason='Recent candles have a gap; no new entry')
+    grouped=p.groupby(p.index.floor('15min')); h=grouped.last()[grouped.count()==3]; h.index=h.index+pd.Timedelta(minutes=15)
+    if len(h)<30 or utc(t)-h.index[-1]>pd.Timedelta(minutes=25): return dict(base,status='WAIT',reason='15-minute trend unavailable')
+    trend=bool(h.iloc[-1]>h.ewm(span=8,adjust=False).mean().iloc[-1]>h.ewm(span=21,adjust=False).mean().iloc[-1])
+    rising=bool(((p>e9)&(e9>e21)&(e9.diff()>0)).tail(FAST.confirmation).all())
+    ext=float((p.iloc[-1]-e9.iloc[-1])/a)
+    stop_dist=max(FAST.min_stop_pct*px,FAST.stop_atr*a)
+    target_dist=max(FAST.min_target_pct*px,FAST.reward_risk*stop_dist)
+    score=round(float((p.iloc[-1]-p.iloc[-4])/a+(e9.iloc[-1]-e21.iloc[-1])/a-max(ext,0)*.25),4)
+    base.update(score=score,stop=px-stop_dist,target=px+target_dist)
+    if not trend: return dict(base,status='WAIT',reason='15-minute direction not bullish')
+    if not rising: return dict(base,status='WAIT',reason='Two 5-minute trend confirmations not met')
+    if ext>FAST.max_extension_atr: return dict(base,status='WAIT',reason='Price extended; wait for a better entry')
+    if target_dist/px<=FAST.round_trip_cost_bps/10000: return dict(base,status='WAIT',reason='Target too small for cost assumption')
+    return dict(base,status='SETUP',reason='Bullish 15m trend and two rising 5m candles')
+
+def fast_record(c,snap):
+    # One transaction, monotonic decision bars. Do not synthesize historical trades.
+    now=utc(snap['observed']); bysym={r['symbol']:r for r in snap['records']}; fresh=set(); actions={}; reasons={}
+    c.execute('BEGIN IMMEDIATE')
+    try:
+        for r in snap['records']:
+            s=r['symbol']
+            if not r.get('fresh') or 'bar' not in r: continue
+            age=now-utc(r['bar'])
+            if not (pd.Timedelta(seconds=FAST.observation_lag_seconds)<=age<=pd.Timedelta(minutes=FAST.max_age_minutes)): continue
+            last=c.execute('SELECT max(bar) FROM decisions WHERE symbol=?',(s,)).fetchone()[0]
+            if last is None or utc(r['bar'])>utc(last): fresh.add(s)
+        exited=set()
+        for p in rows(c,'SELECT * FROM trades WHERE exit_time IS NULL ORDER BY id'):
+            s=p['symbol']; r=bysym.get(s)
+            if s not in fresh or utc(r['bar'])<=utc(p['entry_bar']): continue
+            price=r['price']; age=(utc(r['bar'])-utc(p['entry_bar'])).total_seconds()/60
+            reason=None
+            if price<=p['stop']: reason='Protective stop (observed close)'
+            elif price>=p['target']: reason='Profit target reached (observed close)'
+            elif age>=FAST.max_hold_minutes: reason='Time exit: 60-minute holding limit reached'
+            elif age>=FAST.min_normal_hold_minutes and r.get('weak'): reason='Short-term trend weakened'
+            if reason:
+                c.execute('UPDATE trades SET exit_time=?,exit_bar=?,exit_price=?,exit_reason=? WHERE id=? AND exit_time IS NULL',(now.isoformat(),r['bar'],price,reason,p['id']))
+                actions[s]='SELL'; reasons[s]=reason; exited.add(p['family'])
+        held=rows(c,'SELECT * FROM trades WHERE exit_time IS NULL'); families={p['family'] for p in held}; cats={}
+        for p in held: cats[p['category']]=cats.get(p['category'],0)+1
+        ranked=sorted((r for r in snap['records'] if r['symbol'] in fresh and r['status']=='SETUP'),key=lambda r:(-r['score'],r['symbol']))
+        for r in ranked:
+            s=r['symbol']; family=r['family']; cat=r['category']
+            if family in families|exited: reasons.setdefault(s,'Market already held or exited this scan'); continue
+            if len(families)>=FAST.max_positions or cats.get(cat,0)>=FAST.max_category: reasons[s]='Position or category limit reached'; continue
+            prev=c.execute('SELECT max(exit_bar) FROM trades WHERE family=?',(family,)).fetchone()[0]
+            if prev and utc(r['bar'])-utc(prev)<pd.Timedelta(minutes=FAST.cooldown_minutes): reasons[s]='10-minute cooldown'; continue
+            c.execute('INSERT INTO trades(symbol,family,category,entry_time,entry_bar,entry_price,stop,target,entry_reason) VALUES(?,?,?,?,?,?,?,?,?)',(s,family,cat,now.isoformat(),r['bar'],r['price'],r['stop'],r['target'],r['reason']))
+            actions[s]='BUY'; reasons[s]=r['reason']; families.add(family); cats[cat]=cats.get(cat,0)+1
+        active={p['symbol'] for p in rows(c,'SELECT symbol FROM trades WHERE exit_time IS NULL')}
+        for r in snap['records']:
+            s=r['symbol']; action=actions.get(s,'HOLD' if s in active else 'WAIT'); reason=reasons.get(s,r['reason'])
+            if s in fresh:
+                c.execute('INSERT INTO decisions VALUES(?,?,?,?,?)',(s,r['bar'],now.isoformat(),action,reason))
+            elif r.get('fresh'):
+                reason='No newly completed bar; previous decision preserved'
+            r['action']=action; r['reason']=reason
+        snap['actions']=actions
+        c.execute('INSERT INTO snapshots(observed,payload) VALUES(?,?)',(now.isoformat(),json.dumps(snap,allow_nan=False)))
+        c.execute('COMMIT')
+    except BaseException:
+        c.execute('ROLLBACK'); raise
+
+def browser_fast_scan(path=FAST_DB):
+    c=fast_db(path)
+    try:
+        _report_progress('Checking active futures markets with 5-minute candles')
+        syms=[p[0] for p in fut_PRODUCTS]; data=fut_fetch(syms,'5m','5d'); now=utc()
+        records=[dict(symbol=s,name=n,category=cat,family=f,**fast_features(data.get(s),now)) for s,n,cat,f in fut_PRODUCTS]
+        snap=dict(observed=now.isoformat(),records=records); fast_record(c,snap)
+        return f"{sum(bool(r.get('fresh')) for r in records)} fresh symbols | {sum(r['status']=='SETUP' for r in records)} setups | {list(snap['actions'].values()).count('BUY')} buys | {list(snap['actions'].values()).count('SELL')} sells"
+    finally: c.close()
+
+def show_fast_futures(st,path):
+    c=fast_db(path)
+    try:
+        st.caption('5-minute intraday • Long only • 15-minute trend filter • Fixed rules • Reference trades, not IBKR orders')
+        ts=rows(c,'SELECT * FROM trades ORDER BY id DESC'); closed=[r for r in ts if r['exit_time']]; opened=[r for r in ts if not r['exit_time']]
+        a,b,d=st.columns(3); a.metric('Open positions',len(opened)); b.metric('Closed trades',len(closed)); d.metric('Net winning trades',f"{sum((r['exit_price']/r['entry_price']-1)>FAST.round_trip_cost_bps/10000 for r in closed)/len(closed):.0%}" if closed else '—')
+        st.subheader('BUY / SELL Trade Ledger')
+        for r in ts:
+            r['status']='CLOSED' if r['exit_time'] else 'OPEN'; r['gross']=round((r['exit_price']/r['entry_price']-1)*100,4) if r['exit_time'] else None; r['net']=round(r['gross']-FAST.round_trip_cost_bps/100,4) if r['gross'] is not None else None
+        mapping={'symbol':'Ticker','status':'Status','entry_time':'Buy Date & Time (CT)','entry_price':'Buy Price','target':'Target Price','stop':'Stop Reference','exit_time':'Sell Date & Time (CT)','exit_price':'Sell Price','gross':'Price Return (%)','net':'Estimated Net (%)','exit_reason':'Exit Reason'}
+        ledger=_table(st,ts,mapping=mapping,time_columns=('entry_time','exit_time'))
+        if not ledger.empty: st.download_button('Download trade ledger',ledger.to_csv(index=False),'intraday_futures_ledger_CT.csv',key='fast_ledger_dl')
+        st.caption('Prices are observed completed-candle references, not executable fills. Net % subtracts an illustrative 0.10% round-trip cost; no leverage, multiplier, margin or account P&L. Stops/targets are checked only on fresh scans; gaps can exceed stops and delays can exceed the holding limit.')
+        row=c.execute('SELECT payload FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
+        if not row: st.info('Click Start Scan. New positions require a fresh qualified setup.'); return
+        snap=json.loads(row[0]); data=snap['records']; active=[r for r in data if r.get('fresh')]; candidates=sorted([r for r in active if r['status']=='SETUP'],key=lambda r:-r['score'])[:10]
+        st.caption('Last scan: '+ct_display(snap['observed'])+f' | {len(active)}/{len(data)} symbols fresh')
+        if utc()-utc(snap['observed'])>pd.Timedelta(minutes=FAST.max_age_minutes): st.warning('Scan is stale. Re-scan for current signals.')
+        st.subheader('Top intraday opportunities')
+        cols={'symbol':'Ticker','name':'Market','price':'Price','bar':'Candle Closed (CT)','action':'Action','reason':'Reason'}
+        if candidates: _table(st,candidates,mapping=cols,time_columns=('bar',))
+        else: st.info('No qualified entry on this scan. The model does not force trades.')
+        st.subheader('Market signals')
+        cat=st.selectbox('Category',['All']+sorted({r['category'] for r in data}),key='fast_cat')
+        _table(st,[r for r in data if cat=='All' or r['category']==cat],mapping=cols,time_columns=('bar',))
+        with st.expander('Fixed intraday rules'): st.json(dataclasses.asdict(FAST))
+    finally: c.close()
+
+
 class BrowserScans:
     """One finite scan at a time per server. No unattended infinite worker loop.
     The browser fragment requests subsequent scans only while a session is active.
     """
-    def __init__(self, stock_path=DB_PATH, futures_path=fut_DB):
-        self.stock_path=Path(stock_path); self.futures_path=Path(futures_path)
+    def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB):
+        self.stock_path=Path(stock_path); self.futures_path=Path(futures_path); self.fast_path=Path(fast_path)
         self.lock=threading.Lock(); self.active=None
-        self.status={m:dict(state='Idle',message='Click Start Scan to load market data.',started=None,finished=None) for m in ('Stocks','Futures')}
+        self.status={m:dict(state='Idle',message='Click Start Scan to load market data.',started=None,finished=None) for m in ('Stocks','Futures Intraday','Futures Swing')}
         self.last_auto={}
     def snapshot(self,mode):
         with self.lock: return dict(self.status[mode]),self.active
@@ -946,7 +1115,7 @@ class BrowserScans:
         # Automatic requests are limited to one per newly completed equity bar or
         # fifteen-minute futures time bucket. Retry explicitly with Start Scan.
         if automatic and mode=='Stocks' and not stock_window(now): return False
-        key=iso(latest_bar(now)) if mode=='Stocks' and stock_window(now) else iso(now.floor('15min'))
+        key=iso(latest_bar(now)) if mode=='Stocks' and stock_window(now) else iso((now-pd.Timedelta(seconds=FAST.observation_lag_seconds)).floor('5min')) if mode=='Futures Intraday' else iso(now.floor('15min'))
         with self.lock:
             if self.active is not None: return False
             if automatic and self.last_auto.get(mode)==key: return False
@@ -961,12 +1130,12 @@ class BrowserScans:
         return True
     def _run(self,mode):
         _progress_local.callback=lambda msg:self._progress(mode,msg)
-        path=self.stock_path if mode=='Stocks' else self.futures_path
+        path=self.stock_path if mode=='Stocks' else self.fast_path if mode=='Futures Intraday' else self.futures_path
         state='Complete'; message='Scan complete'
         try:
             path.parent.mkdir(parents=True,exist_ok=True)
             with FileLock(str(path.resolve())+'.worker.lock',timeout=0):
-                message=browser_stock_scan(path) if mode=='Stocks' else browser_futures_scan(path)
+                message=browser_stock_scan(path) if mode=='Stocks' else browser_fast_scan(path) if mode=='Futures Intraday' else browser_futures_scan(path)
         except Timeout:
             state='Error'; message='Another scanner has this database locked. Stop the other scan, or retry after it finishes.'
         except Exception as exc:
@@ -1131,7 +1300,7 @@ def main():
     @st.cache_resource(show_spinner=False)
     def scans(): return BrowserScans()
     manager=scans()
-    mode=st.radio('Asset class',['Stocks','Futures'],horizontal=True,key='web_mode')
+    mode=st.radio('Asset class',['Stocks','Futures Intraday','Futures Swing'],horizontal=True,key='web_mode')
     @st.fragment(run_every='5s')
     def dashboard():
         auto=st.checkbox('Continue scanning automatically while this page is open',value=True,key='web_auto_'+mode)
@@ -1151,6 +1320,7 @@ def main():
         if status['finished']: st.caption('Last scan finished: '+ct_display(status['finished']))
         try:
             if mode=='Stocks': show_stocks(st,manager.stock_path)
+            elif mode=='Futures Intraday': show_fast_futures(st,manager.fast_path)
             else: show_futures(st,manager.futures_path)
         except Exception as exc: st.error(f'Dashboard data unavailable: {exc}')
     dashboard()
