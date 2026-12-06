@@ -1,0 +1,23 @@
+test_archive_immutable (test_engine.EngineTest.test_archive_immutable) ... ok
+test_calendar_holiday_and_early_close (test_engine.EngineTest.test_calendar_holiday_and_early_close) ... ok
+test_causal_prefix (test_engine.EngineTest.test_causal_prefix) ... ok
+test_completed_bars_only (test_engine.EngineTest.test_completed_bars_only) ... ok
+test_correlation_guard (test_engine.EngineTest.test_correlation_guard) ... ok
+test_coverage_gate (test_engine.EngineTest.test_coverage_gate) ... ok
+test_daily_ranking_deterministic (test_engine.EngineTest.test_daily_ranking_deterministic) ... ok
+test_duplicate_order_and_restart (test_engine.EngineTest.test_duplicate_order_and_restart) ... ok
+test_expired_order_no_backdated_fill (test_engine.EngineTest.test_expired_order_no_backdated_fill) ... ok
+test_fill_and_cash_math (test_engine.EngineTest.test_fill_and_cash_math) ... ok
+test_frozen_rules (test_engine.EngineTest.test_frozen_rules) ... ok
+test_full_cycle_snapshot_and_restart (test_engine.EngineTest.test_full_cycle_snapshot_and_restart) ... ok
+test_gap_rejection (test_engine.EngineTest.test_gap_rejection) ... ok
+test_min_hold_counts_trading_bars (test_engine.EngineTest.test_min_hold_counts_trading_bars) ... ok
+test_missing_recent_bar_fails_closed (test_engine.EngineTest.test_missing_recent_bar_fails_closed) ... ok
+test_new_database_paused (test_engine.EngineTest.test_new_database_paused) ... ok
+test_pause_cancels_entry (test_engine.EngineTest.test_pause_cancels_entry) ... ok
+test_risk_circuit_breaker (test_engine.EngineTest.test_risk_circuit_breaker) ... ok
+
+----------------------------------------------------------------------
+Ran 18 tests in 0.844s
+
+OK

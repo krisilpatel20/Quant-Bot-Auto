@@ -1,0 +1,15 @@
+-r requirements-autotrader.txt
+# Existing uploaded research dashboard dependencies
+matplotlib
+plotly
+scipy
+statsmodels
+scikit-learn
+arch
+pykalman
+requests
+fpdf2
+xlsxwriter
+lxml
+html5lib
+databento

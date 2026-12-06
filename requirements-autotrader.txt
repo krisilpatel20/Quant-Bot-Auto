@@ -1,0 +1,9 @@
+# New engine + standalone monitor. Python 3.11 or 3.12 recommended.
+streamlit>=1.32,<2
+pandas>=2.2,<3
+numpy>=1.26,<3
+yfinance>=0.2.54,<2
+exchange-calendars>=4.11,<5
+filelock>=3.13,<4
+# Optional read-only TWS / Gateway check
+ib-insync==0.9.86
