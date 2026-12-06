@@ -1,15 +1,6 @@
--r requirements-autotrader.txt
-# Existing uploaded research dashboard dependencies
-matplotlib
-plotly
-scipy
-statsmodels
-scikit-learn
-arch
-pykalman
-requests
-fpdf2
-xlsxwriter
-lxml
-html5lib
-databento
+streamlit>=1.42,<2
+pandas>=2.2,<3
+numpy>=1.26,<3
+yfinance>=0.2.54,<2
+exchange-calendars>=4.11,<5
+filelock>=3.13,<4
