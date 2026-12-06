@@ -1096,14 +1096,18 @@ def show_fast_futures(st,path):
     finally: c.close()
 
 
+BROWSER_SCANS_CACHE_VERSION = 'three-modes-2026-12-06-r2'
+BROWSER_MODES = ('Stocks', 'Futures Intraday', 'Futures Swing')
+
 class BrowserScans:
     """One finite scan at a time per server. No unattended infinite worker loop.
     The browser fragment requests subsequent scans only while a session is active.
     """
     def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB):
+        self.cache_version=BROWSER_SCANS_CACHE_VERSION
         self.stock_path=Path(stock_path); self.futures_path=Path(futures_path); self.fast_path=Path(fast_path)
         self.lock=threading.Lock(); self.active=None
-        self.status={m:dict(state='Idle',message='Click Start Scan to load market data.',started=None,finished=None) for m in ('Stocks','Futures Intraday','Futures Swing')}
+        self.status={m:dict(state='Idle',message='Click Start Scan to load market data.',started=None,finished=None) for m in BROWSER_MODES}
         self.last_auto={}
     def snapshot(self,mode):
         with self.lock: return dict(self.status[mode]),self.active
@@ -1297,10 +1301,21 @@ def main():
     st.info('Choose an asset class and click Start Scan. No terminal or separate worker is required.')
     with st.expander('Important: research, simulation and storage'):
         st.write('Stock trades are forward paper simulations, not live trades or a historical backtest. Futures record forward-only model reference trades, not actual or executable contract fills. Continuous prices can change at rollover; returns are unlevered price changes, not futures account returns. Automatic scanning works while an active Streamlit session requests scans; it is not unattended 24/7 trading. Keep this app private because the server database is shared across viewers. Community Cloud storage is not guaranteed to survive redeployment or restart; export your history regularly. Yahoo coverage and strategy profitability are not guaranteed.')
+    # The old two-mode cached object can survive a source reload. A new factory
+    # name and explicit schema key invalidate that object without clearing trade DBs.
     @st.cache_resource(show_spinner=False)
-    def scans(): return BrowserScans()
-    manager=scans()
-    mode=st.radio('Asset class',['Stocks','Futures Intraday','Futures Swing'],horizontal=True,key='web_mode')
+    def scans_three_modes_v2(schema_version):
+        return BrowserScans()
+    manager=scans_three_modes_v2(BROWSER_SCANS_CACHE_VERSION)
+    if (getattr(manager,'cache_version',None)!=BROWSER_SCANS_CACHE_VERSION
+            or set(getattr(manager,'status',{}))!=set(BROWSER_MODES)
+            or not hasattr(manager,'fast_path')):
+        scans_three_modes_v2.clear()
+        manager=scans_three_modes_v2(BROWSER_SCANS_CACHE_VERSION)
+    # A widget from the previous release can also hold the obsolete Futures label.
+    if st.session_state.get('web_mode') not in BROWSER_MODES:
+        st.session_state['web_mode']='Futures Swing' if st.session_state.get('web_mode')=='Futures' else 'Stocks'
+    mode=st.radio('Asset class',list(BROWSER_MODES),horizontal=True,key='web_mode')
     @st.fragment(run_every='5s')
     def dashboard():
         auto=st.checkbox('Continue scanning automatically while this page is open',value=True,key='web_auto_'+mode)
