@@ -140,21 +140,37 @@ def pause(c,on=True):
         put(c,'paused',int(on)); event(c,'ENTRY_PAUSE' if on else 'ENTRY_RESUME','Local paper only; protective exits remain enabled')
         if on: c.execute("UPDATE orders SET status='CANCELLED' WHERE side='BUY' AND status='PENDING'")
 
+def directory_symbols(df, col):
+    """Filter exchange symbols before Yahoo download. Nasdaq integrated -A/-B
+    suffixes are preferred shares; ordinary common classes use .A/.B."""
+    required={col,'ETF','Test Issue','Security Name'}
+    if not required.issubset(df.columns): raise RuntimeError('Exchange directory schema changed')
+    df=df[(df['ETF']=='N')&(df['Test Issue']=='N')]
+    names=df['Security Name'].fillna('').str.lower()
+    df=df[~names.str.contains(r'\bwarrants?\b|\brights?\b|\bunits?\b|preferr?ed|preference shares|depositary shares|acquisition corp|\bspac\b|exchange.traded|closed.end fund|\bnotes?\b|\bbonds?\b',regex=True)]
+    if 'Financial Status' in df: df=df[df['Financial Status']=='N']
+    # Reject hyphenated Nasdaq preferred suffixes, but preserve common .A/.B etc.
+    # Also inspect the ACT / CQS fields where available, independently of name.
+    if 'ACT Symbol' in df:
+        df=df[~df['ACT Symbol'].fillna('').str.contains(r'\$',regex=True)]
+    if 'CQS Symbol' in df:
+        df=df[~df['CQS Symbol'].fillna('').str.contains(r'^[A-Z]{1,5}p',regex=True)]
+    result=set()
+    for x in df[col].dropna():
+        x=str(x).strip()
+        if re.fullmatch(r'[A-Z]{1,5}(?:\.[A-Z])?',x): result.add(x.replace('.','-'))
+    return result
+
 def directory():
-    """No silent fallback. Exclude obvious non-common products, validate finalists via metadata."""
+    """Broad exchange directory with pre-download security-type filtering."""
     all_syms=set()
     for file,col in [('nasdaqlisted.txt','Symbol'),('otherlisted.txt','NASDAQ Symbol')]:
         u='https://www.nasdaqtrader.com/dynamic/SymDir/'+file
         req=urllib.request.Request(u,headers={'User-Agent':'PinehurstResearch/1.0'})
         with urllib.request.urlopen(req,timeout=30) as f: df=pd.read_csv(io.BytesIO(f.read()),sep='|',dtype=str)
-        if col not in df or 'ETF' not in df or 'Test Issue' not in df: raise RuntimeError('Exchange directory schema changed')
-        df=df[(df['ETF']=='N')&(df['Test Issue']=='N')]
-        names=df['Security Name'].fillna('').str.lower()
-        df=df[~names.str.contains(r'\bwarrants?\b|\brights?\b|\bunits?\b|preferred|depositary shares|acquisition corp|\bspac\b|exchange traded|closed.end fund|\bnotes?\b|\bbonds?\b',regex=True)]
-        if 'Financial Status' in df: df=df[df['Financial Status']=='N']
-        for x in df[col].dropna():
-            if re.fullmatch(r'[A-Z]{1,5}(?:[.-][A-Z])?',x): all_syms.add(x.replace('.','-'))
+        all_syms.update(directory_symbols(df,col))
     if len(all_syms)<1000: raise RuntimeError('Broad exchange universe incomplete; no new entries')
+    print(f'Exchange universe: {len(all_syms):,} candidate symbols after security-type screening',flush=True)
     return sorted(all_syms)
 
 def fetch(symbols,interval,period):
@@ -175,7 +191,9 @@ def fetch(symbols,interval,period):
                     if len(d): out[sym]=d.sort_index()
                 except (KeyError,ValueError): continue
         except Exception as e: print('Data batch failed:',str(e)[:180],flush=True)
-        if len(symbols)>100: time.sleep(.15)
+        if len(symbols)>100:
+            print(f'Data scan: {min(i+len(batch),len(symbols)):,}/{len(symbols):,} attempted; {len(out):,} with data',flush=True)
+            time.sleep(.15)
     return out
 
 def daily_clean(d,t):
@@ -226,7 +244,7 @@ def ensure_ranks(c,t,universe_file=None):
         data=pd.read_csv(universe_file); universe=sorted(set(data['symbol'].astype(str).str.upper().str.replace('.','-',regex=False)))
         if not universe or any(not re.fullmatch(r'[A-Z]{1,5}(?:-[A-Z])?',x) for x in universe): raise ValueError('Invalid universe CSV symbols')
         source='User-provided universe CSV (not necessarily broad)'
-    else: universe=directory(); source='Nasdaq Trader exchange directories'
+    else: universe=directory(); source='Nasdaq Trader exchange directories (preferred-suffix filter v2)'
     universe=[s for s in universe if s!='SPY']
     a,hist,covered,regime=rank_daily(fetch(universe+['SPY'],'1d','1y'),universe,t)
     with tx(c):
