@@ -953,7 +953,7 @@ FAST_ID = hashlib.sha256(json.dumps([dataclasses.asdict(FAST),fut_PRODUCTS],sort
 FAST_DB = Path(os.getenv('PINEHURST_INTRADAY_FUTURES_DB',str(Path.home()/'.pinehurst_autotrader'/'futures_intraday_v1.sqlite3'))).expanduser()
 FAST_BAR = pd.Timedelta(minutes=5)
 
-def fast_db(path=FAST_DB):
+def fast_db(path=FAST_DB, rule_id=FAST_ID):
     path=Path(path); path.parent.mkdir(parents=True,exist_ok=True)
     c=sqlite3.connect(path,timeout=30,isolation_level=None); c.row_factory=sqlite3.Row
     c.execute('PRAGMA journal_mode=WAL'); c.execute('PRAGMA busy_timeout=30000')
@@ -962,8 +962,8 @@ def fast_db(path=FAST_DB):
     CREATE TABLE IF NOT EXISTS decisions(symbol TEXT,bar TEXT,observed TEXT,action TEXT,reason TEXT,PRIMARY KEY(symbol,bar));
     CREATE TABLE IF NOT EXISTS trades(id INTEGER PRIMARY KEY,symbol TEXT NOT NULL,family TEXT NOT NULL,category TEXT NOT NULL,entry_time TEXT NOT NULL,entry_bar TEXT NOT NULL,entry_price REAL NOT NULL,stop REAL NOT NULL,target REAL NOT NULL,entry_reason TEXT NOT NULL,exit_time TEXT,exit_bar TEXT,exit_price REAL,exit_reason TEXT,UNIQUE(symbol,entry_bar));
     CREATE UNIQUE INDEX IF NOT EXISTS one_open_family ON trades(family) WHERE exit_time IS NULL;''')
-    c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('rule',FAST_ID))
-    if c.execute("SELECT v FROM meta WHERE k='rule'").fetchone()[0]!=FAST_ID:
+    c.execute('INSERT OR IGNORE INTO meta VALUES (?,?)',('rule',rule_id))
+    if c.execute("SELECT v FROM meta WHERE k='rule'").fetchone()[0]!=rule_id:
         c.close(); raise RuntimeError('Intraday strategy changed; use a new database to preserve the old ledger.')
     return c
 
@@ -975,17 +975,20 @@ def fast_clean(d,t):
     d=d[~d.index.duplicated(keep='first')].sort_index().replace([np.inf,-np.inf],np.nan).dropna()
     return d.loc[(d[fut_COLS[:4]]>0).all(axis=1)&(d.volume>=0)&(d.high>=d[['open','close','low']].max(axis=1))&(d.low<=d[['open','close','high']].min(axis=1))]
 
-def fast_features(raw,t):
+def fast_features(raw,t,spot=False):
     d=fast_clean(raw,t)
-    if d.empty: return dict(status='NO DATA',reason='No completed 5-minute data from Yahoo',fresh=False)
+    if d.empty: return dict(status='NO DATA',reason='No completed 5-minute data',fresh=False)
     end=d.index[-1]+FAST_BAR; p=d.close; px=float(p.iloc[-1]); base=dict(bar=end.isoformat(),price=px,fresh=False)
     if utc(t)-end>pd.Timedelta(minutes=FAST.max_age_minutes): return dict(base,status='STALE / CLOSED',reason='No fresh 5-minute candle; exchange closed or feed delayed')
+    if spot:
+        if float(d.volume.iloc[-1])<=0: return dict(base,status='WAIT',reason='No traded volume in latest completed candle')
+        base['fresh']=True  # spot protective exits need a fresh price, not a new entry setup
     if len(d)<FAST.min_history: return dict(base,status='WARMUP',reason='Insufficient completed 5-minute history')
     tr=pd.concat([d.high-d.low,(d.high-p.shift()).abs(),(d.low-p.shift()).abs()],axis=1).max(axis=1)
     atr=tr.ewm(alpha=1/14,adjust=False).mean(); a=float(atr.iloc[-1])
     if not math.isfinite(a) or a<=0: return dict(base,status='WAIT',reason='Invalid volatility estimate')
     if (((d.open-p.shift()).abs()>8*atr.shift())&((d.open/p.shift()-1).abs()>.02)).tail(12).any():
-        return dict(base,status='REVIEW',reason='Possible contract roll or large gap; no reference execution')
+        return dict(base,status='REVIEW',reason='Large price gap; no new entry' if spot else 'Possible contract roll or large gap; no reference execution')
     base.update(fresh=True,atr=a)
     e9=p.ewm(span=9,adjust=False).mean(); e21=p.ewm(span=21,adjust=False).mean()
     weak=bool(((p<e9)&(e9.diff()<0)).tail(2).all())
@@ -1062,15 +1065,16 @@ def browser_fast_scan(path=FAST_DB):
     try:
         _report_progress('Checking active futures markets with 5-minute candles')
         syms=[p[0] for p in fut_PRODUCTS]; data=fut_fetch(syms,'5m','5d'); now=utc()
-        records=[dict(symbol=s,name=n,category=cat,family=f,**fast_features(data.get(s),now)) for s,n,cat,f in fut_PRODUCTS]
+        records=[feed_record(s,n,cat,f,data.get(s),now,'Yahoo continuous futures') for s,n,cat,f in fut_PRODUCTS]
         snap=dict(observed=now.isoformat(),records=records); fast_record(c,snap)
-        return f"{sum(bool(r.get('fresh')) for r in records)} fresh symbols | {sum(r['status']=='SETUP' for r in records)} setups | {list(snap['actions'].values()).count('BUY')} buys | {list(snap['actions'].values()).count('SELL')} sells"
+        return fast_summary(snap)
     finally: c.close()
 
-def show_fast_futures(st,path):
-    c=fast_db(path)
+def show_fast_futures(st,path,spot=False):
+    c=fast_db(path,CRYPTO_ID if spot else FAST_ID)
+    prefix="crypto" if spot else "fast"
     try:
-        st.caption('5-minute intraday • Long only • 15-minute trend filter • Fixed rules • Reference trades, not IBKR orders')
+        st.caption(('Kraken spot crypto (USD), not futures • 24/7 subject to feed availability' if spot else 'Yahoo continuous futures • Delayed feed may block entries')+' • 5-minute candles • Long only • Fixed rules • Reference trades, not IBKR orders')
         ts=rows(c,'SELECT * FROM trades ORDER BY id DESC'); closed=[r for r in ts if r['exit_time']]; opened=[r for r in ts if not r['exit_time']]
         a,b,d=st.columns(3); a.metric('Open positions',len(opened)); b.metric('Closed trades',len(closed)); d.metric('Net winning trades',f"{sum((r['exit_price']/r['entry_price']-1)>FAST.round_trip_cost_bps/10000 for r in closed)/len(closed):.0%}" if closed else '—')
         st.subheader('BUY / SELL Trade Ledger')
@@ -1078,34 +1082,98 @@ def show_fast_futures(st,path):
             r['status']='CLOSED' if r['exit_time'] else 'OPEN'; r['gross']=round((r['exit_price']/r['entry_price']-1)*100,4) if r['exit_time'] else None; r['net']=round(r['gross']-FAST.round_trip_cost_bps/100,4) if r['gross'] is not None else None
         mapping={'symbol':'Ticker','status':'Status','entry_time':'Buy Date & Time (CT)','entry_price':'Buy Price','target':'Target Price','stop':'Stop Reference','exit_time':'Sell Date & Time (CT)','exit_price':'Sell Price','gross':'Price Return (%)','net':'Estimated Net (%)','exit_reason':'Exit Reason'}
         ledger=_table(st,ts,mapping=mapping,time_columns=('entry_time','exit_time'))
-        if not ledger.empty: st.download_button('Download trade ledger',ledger.to_csv(index=False),'intraday_futures_ledger_CT.csv',key='fast_ledger_dl')
-        st.caption('Prices are observed completed-candle references, not executable fills. Net % subtracts an illustrative 0.10% round-trip cost; no leverage, multiplier, margin or account P&L. Stops/targets are checked only on fresh scans; gaps can exceed stops and delays can exceed the holding limit.')
+        if not ledger.empty: st.download_button('Download trade ledger',ledger.to_csv(index=False),('crypto_spot_ledger_CT.csv' if spot else 'intraday_futures_ledger_CT.csv'),key=prefix+'_ledger_dl')
+        st.caption('Prices are observed completed-candle references, not executable fills. Net % subtracts an illustrative 0.10% round-trip cost (actual fees/spreads can be higher); no leverage, multiplier, margin or account P&L. Stops/targets are checked only on fresh scans; gaps can exceed stops and delays can exceed the holding limit.')
         row=c.execute('SELECT payload FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
         if not row: st.info('Click Start Scan. New positions require a fresh qualified setup.'); return
         snap=json.loads(row[0]); data=snap['records']; active=[r for r in data if r.get('fresh')]; candidates=sorted([r for r in active if r['status']=='SETUP'],key=lambda r:-r['score'])[:10]
-        st.caption('Last scan: '+ct_display(snap['observed'])+f' | {len(active)}/{len(data)} symbols fresh')
+        st.caption('Last scan: '+ct_display(snap['observed'])+f' | {sum(r.get("feed_fresh",r.get("fresh",False)) for r in data)}/{len(data)} symbols with fresh prices')
+        if spot: st.caption('Public Kraken spot feed; polls about once per minute while this page is active. No live CME futures prices or orders.')
+        if not any(r.get('feed_fresh',r.get('fresh',False)) for r in data):
+            st.warning('No usable fresh prices. Entries are blocked; this does not mean the market has no opportunities. '+('Check public exchange connectivity and feed errors below.' if spot else 'Yahoo may be delayed or the exchange closed. Use Crypto Intraday for separate spot research; futures require a timely futures feed.'))
         if utc()-utc(snap['observed'])>pd.Timedelta(minutes=FAST.max_age_minutes): st.warning('Scan is stale. Re-scan for current signals.')
         st.subheader('Top intraday opportunities')
-        cols={'symbol':'Ticker','name':'Market','price':'Price','bar':'Candle Closed (CT)','action':'Action','reason':'Reason'}
+        cols={'symbol':'Ticker','name':'Market','price':'Price','bar':'Candle Closed (CT)','age_minutes':'Feed Age (min)','feed_status':'Data Status','action':'Action','reason':'Reason'}
         if candidates: _table(st,candidates,mapping=cols,time_columns=('bar',))
         else: st.info('No qualified entry on this scan. The model does not force trades.')
         st.subheader('Market signals')
-        cat=st.selectbox('Category',['All']+sorted({r['category'] for r in data}),key='fast_cat')
+        cat=st.selectbox('Category',['All']+sorted({r['category'] for r in data}),key=prefix+'_cat')
         _table(st,[r for r in data if cat=='All' or r['category']==cat],mapping=cols,time_columns=('bar',))
         with st.expander('Fixed intraday rules'): st.json(dataclasses.asdict(FAST))
     finally: c.close()
 
 
-BROWSER_SCANS_CACHE_VERSION = 'three-modes-2026-12-06-r2'
-BROWSER_MODES = ('Stocks', 'Futures Intraday', 'Futures Swing')
+# ===== Public exchange crypto spot feed (separate ledger, not futures) =====
+CRYPTO_PAIRS = (
+    ('BTC/USD','Bitcoin','XBTUSD'), ('ETH/USD','Ethereum','ETHUSD'),
+    ('SOL/USD','Solana','SOLUSD'), ('XRP/USD','XRP','XRPUSD'),
+    ('ADA/USD','Cardano','ADAUSD'), ('DOGE/USD','Dogecoin','DOGEUSD'),
+    ('AVAX/USD','Avalanche','AVAXUSD'), ('LINK/USD','Chainlink','LINKUSD'),
+    ('LTC/USD','Litecoin','LTCUSD'), ('BCH/USD','Bitcoin Cash','BCHUSD'),
+)
+CRYPTO_ID = hashlib.sha256(json.dumps(['KRAKEN-SPOT-INTRADAY-1.0',dataclasses.asdict(FAST),CRYPTO_PAIRS],sort_keys=True).encode()).hexdigest()[:16]
+CRYPTO_DB = Path(os.getenv('PINEHURST_CRYPTO_SPOT_DB',str(Path.home()/'.pinehurst_autotrader'/'crypto_spot_v1.sqlite3'))).expanduser()
+
+def kraken_parse(payload):
+    # Kraken always includes the current, uncommitted interval as its final row.
+    if not isinstance(payload,dict): raise ValueError('Invalid exchange response')
+    if payload.get('error'): raise ValueError('; '.join(map(str,payload['error'])))
+    result=payload.get('result',{})
+    keys=[k for k in result if k!='last']
+    if len(keys)!=1: raise ValueError('Expected one exchange market')
+    raw=result[keys[0]]
+    if len(raw)<2: raise ValueError('No committed candles')
+    frame=pd.DataFrame(raw[:-1],columns=['timestamp','open','high','low','close','vwap','volume','count'])
+    frame.index=pd.to_datetime(pd.to_numeric(frame['timestamp'],errors='raise'),unit='s',utc=True)
+    return frame[fut_COLS].apply(pd.to_numeric,errors='coerce').sort_index()
+
+def kraken_fetch(pair):
+    from urllib.parse import urlencode
+    url='https://api.kraken.com/0/public/OHLC?'+urlencode({'pair':pair,'interval':5})
+    req=urllib.request.Request(url,headers={'User-Agent':'Pinehurst-Research/1.0','Accept':'application/json','Cache-Control':'no-cache'})
+    with urllib.request.urlopen(req,timeout=7) as response:
+        return kraken_parse(json.load(response))
+
+def feed_record(symbol,name,cat,family,raw,now,source,spot=False,error=None):
+    record=dict(symbol=symbol,name=name,category=cat,family=family,source=source)
+    if error:
+        return dict(record,status='NO DATA',reason='Feed error: '+str(error)[:180],fresh=False,feed_fresh=False,feed_status='ERROR',age_minutes=None)
+    f=fast_features(raw,now,spot=spot)
+    age=(utc(now)-utc(f['bar'])).total_seconds()/60 if f.get('bar') else None
+    fresh=age is not None and FAST.observation_lag_seconds/60<=age<=FAST.max_age_minutes
+    return dict(record,**f,feed_fresh=fresh,age_minutes=round(age,2) if age is not None else None,feed_status='FRESH' if fresh else 'DELAYED / CLOSED' if age is not None else 'NO DATA')
+
+def fast_summary(snap):
+    records=snap['records']; count=sum(bool(r.get('feed_fresh',r.get('fresh'))) for r in records)
+    actions=list(snap['actions'].values())
+    return f"{count}/{len(records)} fresh prices | {sum(r['status']=='SETUP' for r in records)} setups | {actions.count('BUY')} buys | {actions.count('SELL')} sells"+(' | DATA UNAVAILABLE — no fresh market prices' if not count else '')
+
+def browser_crypto_scan(path=CRYPTO_DB):
+    # Requests are deliberately sequential; no private account or trading API.
+    c=fast_db(path,CRYPTO_ID)
+    try:
+        records=[]; data={}; errors={}
+        for i,(symbol,name,pair) in enumerate(CRYPTO_PAIRS):
+            _report_progress(f'Kraken public spot feed: {i+1}/{len(CRYPTO_PAIRS)} — {symbol}')
+            try: data[symbol]=kraken_fetch(pair)
+            except Exception as exc: errors[symbol]=f'{type(exc).__name__}: {exc}'
+        now=utc()
+        for symbol,name,pair in CRYPTO_PAIRS:
+            records.append(feed_record(symbol,name,'Crypto spot',symbol,data.get(symbol),now,'Kraken spot',spot=True,error=errors.get(symbol)))
+        snap=dict(observed=now.isoformat(),records=records,source='Kraken spot OHLC'); fast_record(c,snap)
+        return fast_summary(snap)
+    finally: c.close()
+
+BROWSER_SCANS_CACHE_VERSION = 'four-modes-crypto-2026-12-06-r1'
+BROWSER_MODES = ('Stocks', 'Crypto Intraday (Spot)', 'Futures Intraday', 'Futures Swing')
 
 class BrowserScans:
     """One finite scan at a time per server. No unattended infinite worker loop.
     The browser fragment requests subsequent scans only while a session is active.
     """
-    def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB):
+    def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB, crypto_path=CRYPTO_DB):
         self.cache_version=BROWSER_SCANS_CACHE_VERSION
-        self.stock_path=Path(stock_path); self.futures_path=Path(futures_path); self.fast_path=Path(fast_path)
+        self.stock_path=Path(stock_path); self.futures_path=Path(futures_path); self.fast_path=Path(fast_path); self.crypto_path=Path(crypto_path)
         self.lock=threading.Lock(); self.active=None
         self.status={m:dict(state='Idle',message='Click Start Scan to load market data.',started=None,finished=None) for m in BROWSER_MODES}
         self.last_auto={}
@@ -1117,9 +1185,10 @@ class BrowserScans:
         if mode not in self.status: raise ValueError('Unknown asset class')
         now=utc()
         # Automatic requests are limited to one per newly completed equity bar or
-        # fifteen-minute futures time bucket. Retry explicitly with Start Scan.
+        # five-/fifteen-minute futures buckets, or one minute for crypto spot.
+        # Retry explicitly with Start Scan.
         if automatic and mode=='Stocks' and not stock_window(now): return False
-        key=iso(latest_bar(now)) if mode=='Stocks' and stock_window(now) else iso((now-pd.Timedelta(seconds=FAST.observation_lag_seconds)).floor('5min')) if mode=='Futures Intraday' else iso(now.floor('15min'))
+        key=iso(now.floor('1min')) if mode=='Crypto Intraday (Spot)' else iso(latest_bar(now)) if mode=='Stocks' and stock_window(now) else iso((now-pd.Timedelta(seconds=FAST.observation_lag_seconds)).floor('5min')) if mode=='Futures Intraday' else iso(now.floor('15min'))
         with self.lock:
             if self.active is not None: return False
             if automatic and self.last_auto.get(mode)==key: return False
@@ -1134,12 +1203,13 @@ class BrowserScans:
         return True
     def _run(self,mode):
         _progress_local.callback=lambda msg:self._progress(mode,msg)
-        path=self.stock_path if mode=='Stocks' else self.fast_path if mode=='Futures Intraday' else self.futures_path
+        path=self.crypto_path if mode=='Crypto Intraday (Spot)' else self.stock_path if mode=='Stocks' else self.fast_path if mode=='Futures Intraday' else self.futures_path
         state='Complete'; message='Scan complete'
         try:
             path.parent.mkdir(parents=True,exist_ok=True)
             with FileLock(str(path.resolve())+'.worker.lock',timeout=0):
-                message=browser_stock_scan(path) if mode=='Stocks' else browser_fast_scan(path) if mode=='Futures Intraday' else browser_futures_scan(path)
+                message=browser_crypto_scan(path) if mode=='Crypto Intraday (Spot)' else browser_stock_scan(path) if mode=='Stocks' else browser_fast_scan(path) if mode=='Futures Intraday' else browser_futures_scan(path)
+                if 'DATA UNAVAILABLE' in message: state='No fresh data'
         except Timeout:
             state='Error'; message='Another scanner has this database locked. Stop the other scan, or retry after it finishes.'
         except Exception as exc:
@@ -1298,20 +1368,20 @@ def main():
     st.title('Pinehurst Capital')
     st.subheader('Institutional Quant Auto-Trader')
     st.caption('Central Time (CST/CDT) • Fixed strategy • No broker orders')
-    st.info('Choose an asset class and click Start Scan. No terminal or separate worker is required.')
+    st.info('Choose Crypto Intraday (Spot) for weekend/day-night crypto research, or Futures Intraday for exchange-listed futures. Click Start Scan. No terminal required.')
     with st.expander('Important: research, simulation and storage'):
-        st.write('Stock trades are forward paper simulations, not live trades or a historical backtest. Futures record forward-only model reference trades, not actual or executable contract fills. Continuous prices can change at rollover; returns are unlevered price changes, not futures account returns. Automatic scanning works while an active Streamlit session requests scans; it is not unattended 24/7 trading. Keep this app private because the server database is shared across viewers. Community Cloud storage is not guaranteed to survive redeployment or restart; export your history regularly. Yahoo coverage and strategy profitability are not guaranteed.')
-    # The old two-mode cached object can survive a source reload. A new factory
+        st.write('Stock trades are forward paper simulations, not live trades or a historical backtest. Futures record forward-only model reference trades, not actual or executable contract fills. Continuous prices can change at rollover; returns are unlevered price changes, not futures account returns. Crypto Intraday uses Kraken USD spot candles (not CME futures) and a separate reference ledger. It polls approximately every minute, evaluates completed five-minute candles only, and blocks stale prices. Automatic scanning works while an active Streamlit session requests scans; it is not unattended 24/7 trading. Keep this app private because the server database is shared across viewers. Community Cloud storage is not guaranteed to survive redeployment or restart; export your history regularly. Yahoo coverage and strategy profitability are not guaranteed.')
+    # Older cached managers can survive a source reload. A new factory
     # name and explicit schema key invalidate that object without clearing trade DBs.
     @st.cache_resource(show_spinner=False)
-    def scans_three_modes_v2(schema_version):
+    def scans_four_modes_v1(schema_version):
         return BrowserScans()
-    manager=scans_three_modes_v2(BROWSER_SCANS_CACHE_VERSION)
+    manager=scans_four_modes_v1(BROWSER_SCANS_CACHE_VERSION)
     if (getattr(manager,'cache_version',None)!=BROWSER_SCANS_CACHE_VERSION
             or set(getattr(manager,'status',{}))!=set(BROWSER_MODES)
-            or not hasattr(manager,'fast_path')):
-        scans_three_modes_v2.clear()
-        manager=scans_three_modes_v2(BROWSER_SCANS_CACHE_VERSION)
+            or not hasattr(manager,'fast_path') or not hasattr(manager,'crypto_path')):
+        scans_four_modes_v1.clear()
+        manager=scans_four_modes_v1(BROWSER_SCANS_CACHE_VERSION)
     # A widget from the previous release can also hold the obsolete Futures label.
     if st.session_state.get('web_mode') not in BROWSER_MODES:
         st.session_state['web_mode']='Futures Swing' if st.session_state.get('web_mode')=='Futures' else 'Stocks'
@@ -1329,12 +1399,14 @@ def main():
         status,active=manager.snapshot(mode)
         if status['state']=='Scanning': st.info('Scanning — '+ct_text(status['message']))
         elif status['state']=='Error': st.error('Scan failed — '+ct_text(status['message']))
+        elif status['state']=='No fresh data': st.warning(ct_text(status['message']))
         elif status['state']=='Complete': st.success(ct_text(status['message']))
         else: st.caption(ct_text(status['message']))
         if active and active!=mode: st.caption(f'{active} scan is running; the server processes one scan at a time.')
         if status['finished']: st.caption('Last scan finished: '+ct_display(status['finished']))
         try:
             if mode=='Stocks': show_stocks(st,manager.stock_path)
+            elif mode=='Crypto Intraday (Spot)': show_fast_futures(st,manager.crypto_path,spot=True)
             elif mode=='Futures Intraday': show_fast_futures(st,manager.fast_path)
             else: show_futures(st,manager.futures_path)
         except Exception as exc: st.error(f'Dashboard data unavailable: {exc}')
