@@ -1505,15 +1505,216 @@ def browser_stock_fast_scan(path=STOCK_FAST_DB,stock_path=DB_PATH):
         return fast_summary(snap)
     finally: c.close()
 
-BROWSER_SCANS_CACHE_VERSION = 'six-modes-stock-intraday-v1'
-BROWSER_MODES = ('Stocks', STOCK_FAST_MODE, 'Crypto Intraday (Spot)', 'Futures Intraday', 'Futures Swing')
+# ===== Short-term stock momentum breakout research (independent version) =====
+BREAK_MODE = 'Stocks Momentum (5–10% targets)'
+@dataclasses.dataclass(frozen=True)
+class BreakoutRules:
+    version: str = 'PINEHURST-STOCK-BREAKOUT-1.0-research'
+    min_price: float = 10.
+    min_adv: float = 20_000_000.
+    min_daily_range: float = .02
+    min_rvol: float = 1.4
+    min_impulse: float = .012
+    min_target: float = .05
+    max_target: float = .10
+    min_stop: float = .015
+    max_stop: float = .035
+    reward_risk: float = 2.0
+    trail_trigger: float = .03
+    trail_distance: float = .025
+    max_sessions: int = 5
+    max_positions: int = 5
+    max_universe: int = 200
+    max_age_minutes: int = 22
+    observation_lag_seconds: int = 60
+    cost_bps: float = 20.
+BR = BreakoutRules()
+BR_BAR = pd.Timedelta(minutes=15)
+BR_SEED = tuple(dict.fromkeys((*STOCK_FAST_SEED, *('ALAB APP AFRM UPST SOFI RDDT IONQ RKLB ASTS LUNR RGTI QBTS QS HIMS TEM NBIS APLD CRWV SMR OKLO GEV CEG VST PWR VRT ETN MOD FIX TTD DUOL W DAY CAVA CELH ELF RIVN LCID ACHR JOBY FSLR ENPH SEDG NXT ON MP AA CLF STLD X FICO MNDY ZS S FTNT CYBR GTLB MDB ESTC HUBS TEAM DOCU WDAY PATH BILL PYPL SQ XYZ AFRM DKNG PENN ROKU SPOT PINS SNAP TOST DASH CVNA KMX CAR U CCL RCL NCLH UAL DAL AAL MRNA BNTX VRTX REGN ALNY INSM EXAS ILMN RXRX CRSP NTLA BEAM AXSM VKTX SAVA BBAI AI AMBA CLS FLEX JBL TER COHR LITE AAOI AVAV KTOS MRCY HII'.split()))))
+BR_ID = hashlib.sha256(json.dumps([dataclasses.asdict(BR),BR_SEED],sort_keys=True).encode()).hexdigest()[:16]
+BR_DB = Path(os.getenv('PINEHURST_STOCK_BREAKOUT_DB',str(Path.home()/'.pinehurst_autotrader'/'stock_breakout_reference_v1.sqlite3'))).expanduser()
+
+def breakout_universe(stock_path,now):
+    # Use the existing broad-market liquidity/volatility snapshot if present,
+    # independent of the swing ranking score or bullish market gate.
+    selected=[]
+    day=str(previous_complete_day(now).date())
+    if Path(stock_path).exists():
+        with contextlib.closing(sqlite3.connect(str(stock_path),timeout=10)) as c:
+            if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ranks'").fetchone():
+                selected=[r[0] for r in c.execute('SELECT symbol FROM ranks WHERE day=? AND adv>=? AND price>=? ORDER BY vol DESC,adv DESC,symbol LIMIT 200',(day,BR.min_adv,BR.min_price))]
+    if selected:
+        return selected[:BR.max_universe], f'Broad-market daily snapshot: {len(selected)} liquid higher-volatility candidates (not swing score filtered)'
+    syms=list(BR_SEED[:BR.max_universe]); return syms,f'Initial research watchlist: {len(syms)} stocks; not the entire exchange. Stocks (Swing) can build a broader daily universe snapshot.'
+
+def breakout_clean(raw,now):
+    if raw is None or raw.empty or not set(fut_COLS).issubset(raw.columns): return pd.DataFrame(columns=fut_COLS)
+    d=raw[fut_COLS].copy(); idx=pd.DatetimeIndex(d.index)
+    if idx.tz is None: return d.iloc[:0]
+    d.index=idx.tz_convert('UTC'); d=d.loc[(d.index+BR_BAR<=utc(now)-pd.Timedelta(seconds=BR.observation_lag_seconds))&(d.index==d.index.floor('15min'))]
+    d=d[~d.index.duplicated(keep='first')].sort_index().replace([np.inf,-np.inf],np.nan).dropna()
+    d=d.loc[(d[fut_COLS[:4]]>0).all(axis=1)&(d.volume>=0)&(d.high>=d[['open','close','low']].max(axis=1))&(d.low<=d[['open','close','high']].min(axis=1))]
+    groups=[]
+    for _,g in d.groupby(d.index.tz_convert('America/New_York').date):
+        ss=session(g.index[0]);
+        if ss: groups.append(g.loc[(g.index>=ss[1])&(g.index+BR_BAR<=ss[2])])
+    return pd.concat(groups).sort_index() if groups else d.iloc[:0]
+
+def breakout_record(symbol,raw,now):
+    d=breakout_clean(raw,now); base=dict(symbol=symbol,name=symbol,family=symbol,category='US stocks',fresh=False,feed_fresh=False,feed_status='NO DATA',status='WAIT',reason='No completed regular-session candles')
+    if d.empty: return base
+    end=d.index[-1]+BR_BAR; px=float(d.close.iloc[-1]); age=(utc(now)-end).total_seconds()/60
+    base.update(bar=iso(end),price=px,age_minutes=round(age,2),feed_status='DELAYED / CLOSED')
+    ss=session(now)
+    if not ss or not ss[1]<end<=ss[2] or not BR.observation_lag_seconds/60<=age<=BR.max_age_minutes:
+        return dict(base,reason='No fresh current-session 15-minute candle')
+    base.update(feed_fresh=True,feed_status='FRESH',fresh=True)
+    if float(d.volume.iloc[-1])<=0: return dict(base,fresh=False,reason='No traded volume on latest candle')
+    p=d.close; e8=p.ewm(span=8,adjust=False).mean(); e21=p.ewm(span=21,adjust=False).mean()
+    base['weak']=bool(((p<e21)&(e8.diff()<0)).tail(3).all())
+    today=ss[0].date(); dates=d.index.tz_convert('America/New_York').date
+    prior=d.loc[dates<today]; cur=d.loc[dates==today]
+    # Only prior fully covered regular sessions contribute to daily/volume benchmarks.
+    days=[]; full=[]
+    for date,g in prior.groupby(prior.index.tz_convert('America/New_York').date):
+        ps=session(g.index[0]); expected=int((ps[2]-ps[1])//BR_BAR)
+        if len(g)!=expected or g.index[0]!=ps[1] or g.index[-1]+BR_BAR!=ps[2]: continue
+        days.append(dict(close=float(g.close.iloc[-1]),high=float(g.high.max()),low=float(g.low.min()),adv=float((g.close*g.volume).sum())))
+        full.append(g)
+    if len(days)<8 or len(d)<100: return dict(base,reason='Need at least eight complete prior sessions')
+    daily=pd.DataFrame(days); adv=float(daily.adv.tail(10).median()); rng=float(((daily.high-daily.low)/daily.close).tail(10).median())
+    if len(cur)<4 or cur.index[0]!=ss[1] or not (cur.index.to_series().diff().iloc[1:]==BR_BAR).all(): return dict(base,reason='Wait for four contiguous regular-session candles')
+    # Same time of day cumulative relative volume, rather than comparing partial days with full days.
+    n=len(cur); vols=[float(g.volume.iloc[:n].sum()) for g in full[-10:] if len(g)>=n and g.index[0].tz_convert('America/New_York').time()==cur.index[0].tz_convert('America/New_York').time()]
+    baseline=float(np.median(vols)) if len(vols)>=5 else 0.; rvol=float(cur.volume.sum()/baseline) if baseline>0 else 0.
+    impulse=float(px/cur.close.iloc[-4]-1); change=float(px/daily.close.iloc[-1]-1)
+    # Breakout over previous 20 completed bars; no current-bar leakage.
+    resistance=d.high.shift(1).rolling(20,min_periods=20).max()
+    crossed=(p>resistance)&(p.shift(1)<=resistance.shift(1))
+    recent=np.flatnonzero(crossed.tail(6).to_numpy()); trigger=None
+    if len(recent): trigger=float(resistance.tail(6).iloc[recent[-1]])
+    tr=pd.concat([d.high-d.low,(d.high-p.shift()).abs(),(d.low-p.shift()).abs()],axis=1).max(axis=1)
+    atr=float(tr.ewm(alpha=1/14,adjust=False).mean().iloc[-1]); stop_pct=max(BR.min_stop,2*atr/px,.55*rng)
+    target_pct=max(BR.min_target,BR.reward_risk*stop_pct,1.4*rng)
+    base.update(rvol=round(rvol,2),session_return=round(change*100,2),impulse=round(impulse*100,2),daily_range=round(rng*100,2),adv=round(adv),score=round(25*min(rvol,4)+1000*impulse+250*change,2),stop=px*(1-stop_pct),target=px*(1+min(target_pct,BR.max_target)))
+    if px<BR.min_price or adv<BR.min_adv: return dict(base,reason='Below price or dollar-volume requirement')
+    if rng<BR.min_daily_range: return dict(base,reason='Recent daily range too small for large-move strategy')
+    if rvol<BR.min_rvol: return dict(base,reason='Relative volume below 1.4×')
+    if impulse<BR.min_impulse: return dict(base,reason='Recent momentum below 1.2%')
+    if trigger is None or px<trigger or px/trigger-1>.04: return dict(base,reason='No recent breakout or price too extended above breakout')
+    if not px>e8.iloc[-1]>e21.iloc[-1] or e8.iloc[-1]<=e8.iloc[-2]: return dict(base,reason='Trend not confirmed')
+    if stop_pct>BR.max_stop or BR.max_target<BR.reward_risk*stop_pct: return dict(base,reason='Volatility requires excessive stop distance')
+    if utc(now)>=ss[2]-pd.Timedelta(minutes=30): return dict(base,reason='No new entries during final 30 minutes of session')
+    return dict(base,status='SETUP',reason='Recent breakout + rising trend + abnormal volume; ranked by momentum and volume')
+
+def breakout_record_trades(c,snap):
+    now=utc(snap['observed']); rec={r['symbol']:r for r in snap['records']}; actions={}; reasons={}; fresh=set(); exited=set()
+    c.execute('BEGIN IMMEDIATE')
+    try:
+        for s,r in rec.items():
+            if not r.get('fresh') or not r.get('bar'): continue
+            age=now-utc(r['bar']); last=c.execute('SELECT max(bar) FROM decisions WHERE symbol=?',(s,)).fetchone()[0]
+            if pd.Timedelta(seconds=BR.observation_lag_seconds)<=age<=pd.Timedelta(minutes=BR.max_age_minutes) and (last is None or utc(r['bar'])>utc(last)): fresh.add(s)
+        for p in rows(c,'SELECT * FROM trades WHERE exit_time IS NULL ORDER BY id'):
+            s=p['symbol']; r=rec.get(s)
+            if s not in fresh or utc(r['bar'])<=utc(p['entry_bar']): continue
+            px=r['price']; key='highwater_'+str(p['id']); old_peak=c.execute('SELECT v FROM meta WHERE k=?',(key,)).fetchone(); peak=max(float(old_peak[0]) if old_peak else p['entry_price'],px); c.execute('INSERT OR REPLACE INTO meta VALUES(?,?)',(key,str(peak)))
+            # The initial stop is immutable; the trailing threshold ratchets separately.
+            trail=peak*(1-BR.trail_distance) if peak/p['entry_price']-1>=BR.trail_trigger else -1.
+            a=pd.Timestamp(utc(p['entry_bar']).tz_convert('America/New_York').date()); b=pd.Timestamp(utc(r['bar']).tz_convert('America/New_York').date())
+            held_sessions=len(CAL.sessions_in_range(a,b))-1
+            reason=None
+            if px<=p['stop']: reason='Protective stop (observed close)'
+            elif px>=p['target']: reason='Profit target reached (observed close)'
+            elif px<=trail: reason='Trailing profit protection (observed close)'
+            elif held_sessions>=BR.max_sessions: reason='Five-session time exit'
+            elif utc(r['bar'])-utc(p['entry_bar'])>=pd.Timedelta(hours=1) and r.get('weak'): reason='Momentum trend deteriorated'
+            if reason:
+                c.execute('UPDATE trades SET exit_time=?,exit_bar=?,exit_price=?,exit_reason=? WHERE id=? AND exit_time IS NULL',(iso(now),r['bar'],px,reason,p['id'])); actions[s]='SELL'; reasons[s]=reason; exited.add(s)
+        held={p['symbol'] for p in rows(c,'SELECT symbol FROM trades WHERE exit_time IS NULL')}
+        for r in sorted((r for s,r in rec.items() if s in fresh and r['status']=='SETUP'),key=lambda r:(-r['score'],r['symbol'])):
+            s=r['symbol']
+            if s in held or s in exited: continue
+            if len(held)>=BR.max_positions: reasons[s]='Five-position limit reached'; continue
+            prev=c.execute('SELECT max(exit_bar) FROM trades WHERE symbol=?',(s,)).fetchone()[0]
+            if prev and utc(r['bar'])-utc(prev)<pd.Timedelta(minutes=60): reasons[s]='60-minute re-entry cooldown'; continue
+            c.execute('INSERT INTO trades(symbol,family,category,entry_time,entry_bar,entry_price,stop,target,entry_reason) VALUES(?,?,?,?,?,?,?,?,?)',(s,s,r['category'],iso(now),r['bar'],r['price'],r['stop'],r['target'],r['reason'])); held.add(s); actions[s]='BUY'; reasons[s]=r['reason']
+        for s,r in rec.items():
+            r['action']=actions.get(s,'HOLD' if s in held else 'WAIT'); r['reason']=reasons.get(s,r['reason'])
+            if s in fresh: c.execute('INSERT INTO decisions VALUES(?,?,?,?,?)',(s,r['bar'],iso(now),r['action'],r['reason']))
+            elif r.get('fresh'): r['reason']='No newly completed bar; previous decision preserved'
+        snap['actions']=actions; c.execute('INSERT INTO snapshots(observed,payload) VALUES(?,?)',(iso(now),json.dumps(snap,allow_nan=False))); c.execute('COMMIT')
+    except BaseException: c.execute('ROLLBACK'); raise
+
+def browser_breakout_scan(path=BR_DB,stock_path=DB_PATH):
+    c=fast_db(path,BR_ID)
+    try:
+        start=utc(); ss=session(start)
+        if not ss or not ss[1]<=start<=ss[2]+pd.Timedelta(minutes=BR.max_age_minutes): return 'Regular stock market closed. Existing positions retained for next session.'
+        syms,source=breakout_universe(stock_path,start); held=[p['symbol'] for p in rows(c,'SELECT symbol FROM trades WHERE exit_time IS NULL')]
+        syms=list(dict.fromkeys(held+syms)); _report_progress(f'Momentum stocks: downloading {len(syms)} candidates')
+        data=fetch(syms,'15m','1mo'); now=utc(); rec=[breakout_record(s,data.get(s),now) for s in syms]; snap=dict(observed=iso(now),records=rec,source=source)
+        breakout_record_trades(c,snap); return fast_summary(snap)
+    finally: c.close()
+
+def breakout_replay(raw,symbol,now):
+    d=breakout_clean(raw,now); c=fast_db(':memory:',BR_ID); tested=0; setups=0
+    try:
+        # Most recent five sessions, with earlier bars for warmup. No live journal writes.
+        days=sorted(set(d.index.tz_convert('America/New_York').date))[-5:]
+        for i,dt in enumerate(d.index):
+            t=dt+BR_BAR+pd.Timedelta(seconds=BR.observation_lag_seconds)
+            if dt.tz_convert('America/New_York').date() not in days or t>utc(now): continue
+            r=breakout_record(symbol,d.iloc[:i+1],t); tested+=1; setups+=int(r['status']=='SETUP'); breakout_record_trades(c,dict(observed=iso(t),records=[r]))
+        return dict(bars=tested,setups=setups,trades=rows(c,'SELECT * FROM trades ORDER BY id'))
+    finally: c.close()
+
+def breakout_ledger(st,trades,key):
+    records=[]
+    for p in trades:
+        r=dict(p); r['status']='CLOSED' if r['exit_time'] else 'OPEN'; r['net']=round((r['exit_price']/r['entry_price']-1)*100-BR.cost_bps/100,3) if r['exit_time'] else None; records.append(r)
+    df=_table(st,records,mapping={'symbol':'Ticker','status':'Status','entry_time':'Buy Date & Time (CT)','entry_price':'Buy Price','target':'Target Price','stop':'Initial Stop','exit_time':'Sell Date & Time (CT)','exit_price':'Sell Price','net':'Estimated Net Return (%)','exit_reason':'Exit Reason'},time_columns=('entry_time','exit_time'))
+    if not df.empty: st.download_button('Download ledger',df.to_csv(index=False),key+'_CT.csv',key=key+'_dl')
+
+def show_breakout(st,path):
+    st.caption('Short-term stock momentum • 5–10% target, not a forecast • Hours to several sessions • No SPY veto • Fixed rules • Long only')
+    with contextlib.closing(fast_db(path,BR_ID)) as c:
+        trades=rows(c,'SELECT * FROM trades ORDER BY id DESC'); closed=[p for p in trades if p['exit_time']]; a,b,d=st.columns(3); a.metric('Open positions',len(trades)-len(closed)); b.metric('Closed trades',len(closed)); d.metric('Net winning trades',f"{sum(p['exit_price']/p['entry_price']-1>BR.cost_bps/10000 for p in closed)/len(closed):.0%}" if closed else '—')
+        st.subheader('BUY / SELL Trade Ledger'); breakout_ledger(st,trades,'stock_momentum')
+        st.caption('Reference prices at observed 15-minute closes, not broker fills or a funded account. Estimated returns subtract 0.20% round-trip costs. Overnight gaps and data delays may exceed stops. Positions are retained overnight.')
+        row=c.execute('SELECT payload FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
+        if row:
+            snap=json.loads(row[0]); data=snap['records']; counts=diagnostic_counts(data); st.caption(snap['source']); st.caption('Last scan: '+ct_display(snap['observed'])); a,b,d,e=st.columns(4); a.metric('Fresh prices',counts['feed']); b.metric('Usable',counts['usable']); d.metric('Qualified setups',counts['setups']); e.metric('New buys',counts['buys'])
+            if utc()-utc(snap['observed'])>pd.Timedelta(minutes=BR.max_age_minutes): st.warning('Snapshot is stale; not current recommendations.')
+            mapping={'symbol':'Ticker','price':'Price','bar':'Candle Close (CT)','rvol':'Relative Volume (×)','session_return':'Session Change (%)','impulse':'Recent Momentum (%)','daily_range':'Typical Daily Range (%)','score':'Ranking Score','target':'Target','stop':'Initial Stop','action':'Action','reason':'Reason'}
+            st.subheader('Top 10 momentum setups'); top=sorted([r for r in data if r['status']=='SETUP' and r.get('fresh')],key=lambda r:-r['score'])[:10]; _table(st,top,mapping=mapping,time_columns=('bar',))
+            if not top: st.info('No qualified breakout on this scan. Review rejection counts below.')
+            with st.expander('Why candidates were rejected',expanded=not top): _table(st,counts['reasons'],mapping={'reason':'Reason','count':'Stocks'})
+            with st.expander('All scanned stocks'): _table(st,data,mapping=mapping,time_columns=('bar',))
+        else: st.info('Click Start Scan to evaluate the watchlist.')
+    with st.expander('Historical replay — last five trading sessions'):
+        st.caption('Single-stock historical reference replay with fixed rules and prior-bar data only. Never modifies forward ledger. Not a portfolio backtest.')
+        sym=st.text_input('Stock ticker',value='NVDA',key='breakout_replay_symbol').strip().upper()
+        if st.button('Run 5-session replay',key='breakout_replay'):
+            try:
+                if not re.fullmatch(r'[A-Z]{1,5}(?:-[A-Z])?',sym): raise ValueError('Enter a valid US stock ticker')
+                with st.spinner('Downloading and replaying completed historical bars…'): result=breakout_replay(fetch([sym],'15m','1mo').get(sym),sym,utc())
+                st.session_state['breakout_replay_result']=(sym,result)
+            except Exception as exc: st.error('Replay unavailable: '+str(exc))
+        saved=st.session_state.get('breakout_replay_result')
+        if saved and saved[0]==sym:
+            result=saved[1]; st.caption(f"{result['bars']} bars tested; {result['setups']} setups; {len(result['trades'])} reference buys"); breakout_ledger(st,result['trades'],'stock_momentum_replay')
+    with st.expander('Fixed strategy settings'): st.json(dataclasses.asdict(BR))
+
+BROWSER_SCANS_CACHE_VERSION = 'stock-momentum-v1'
+BROWSER_MODES = (BREAK_MODE, 'Stocks', STOCK_FAST_MODE, 'Crypto Intraday (Spot)', 'Futures Intraday', 'Futures Swing')
 
 class BrowserScans:
     """One finite scan at a time per server. No unattended infinite worker loop.
     The browser fragment requests subsequent scans only while a session is active.
     """
-    def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB, crypto_path=CRYPTO_DB, stock_fast_path=STOCK_FAST_DB):
-        self.stock_fast_path=Path(stock_fast_path)
+    def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB, crypto_path=CRYPTO_DB, stock_fast_path=STOCK_FAST_DB, breakout_path=BR_DB):
+        self.stock_fast_path=Path(stock_fast_path); self.breakout_path=Path(breakout_path)
         self.cache_version=BROWSER_SCANS_CACHE_VERSION
         self.stock_path=Path(stock_path); self.futures_path=Path(futures_path); self.fast_path=Path(fast_path); self.crypto_path=Path(crypto_path)
         self.lock=threading.Lock(); self.active=set()
@@ -1530,13 +1731,13 @@ class BrowserScans:
         # five-/fifteen-minute futures buckets, or one minute for crypto spot.
         # Retry explicitly with Start Scan.
         if automatic and mode=='Stocks' and not stock_window(now): return False
-        if automatic and mode==STOCK_FAST_MODE:
+        if automatic and mode in (STOCK_FAST_MODE,BREAK_MODE):
             ss=session(now)
-            if not ss or not ss[1]<=now<=ss[2]+pd.Timedelta(minutes=FAST.max_age_minutes): return False
+            if not ss or not ss[1]<=now<=ss[2]+pd.Timedelta(minutes=BR.max_age_minutes if mode==BREAK_MODE else FAST.max_age_minutes): return False
         # Crypto and futures retry on minute buckets, not just once per five-minute candle.
         # The ledger's per-bar decision key prevents repeated trades on a candle.
         # Stocks retry an incomplete scan every three minutes; full successful bars remain locked.
-        key=iso(now.floor('3min' if mode=='Stocks' else '1min' if mode in ('Crypto Intraday (Spot)','Futures Intraday',STOCK_FAST_MODE) else '15min'))
+        key=iso(now.floor('3min' if mode in ('Stocks',BREAK_MODE) else '1min' if mode in ('Crypto Intraday (Spot)','Futures Intraday',STOCK_FAST_MODE) else '15min'))
         with self.lock:
             if mode in self.active: return False
             # Keep Yahoo scans serialized to avoid overloading its shared endpoint;
@@ -1556,12 +1757,12 @@ class BrowserScans:
         return True
     def _run(self,mode):
         _progress_local.callback=lambda msg:self._progress(mode,msg)
-        path=self.stock_fast_path if mode==STOCK_FAST_MODE else self.crypto_path if mode=='Crypto Intraday (Spot)' else self.stock_path if mode=='Stocks' else self.fast_path if mode=='Futures Intraday' else self.futures_path
+        path=self.breakout_path if mode==BREAK_MODE else self.stock_fast_path if mode==STOCK_FAST_MODE else self.crypto_path if mode=='Crypto Intraday (Spot)' else self.stock_path if mode=='Stocks' else self.fast_path if mode=='Futures Intraday' else self.futures_path
         state='Complete'; message='Scan complete'
         try:
             path.parent.mkdir(parents=True,exist_ok=True)
             with FileLock(str(path.resolve())+'.worker.lock',timeout=0):
-                message=browser_stock_fast_scan(path,self.stock_path) if mode==STOCK_FAST_MODE else browser_crypto_scan(path) if mode=='Crypto Intraday (Spot)' else browser_stock_scan(path) if mode=='Stocks' else browser_fast_scan(path) if mode=='Futures Intraday' else browser_futures_scan(path)
+                message=browser_breakout_scan(path,self.stock_path) if mode==BREAK_MODE else browser_stock_fast_scan(path,self.stock_path) if mode==STOCK_FAST_MODE else browser_crypto_scan(path) if mode=='Crypto Intraday (Spot)' else browser_stock_scan(path) if mode=='Stocks' else browser_fast_scan(path) if mode=='Futures Intraday' else browser_futures_scan(path)
                 if 'DATA UNAVAILABLE' in message: state='No fresh data'
         except Timeout:
             state='Error'; message='Another scanner has this database locked. Stop the other scan, or retry after it finishes.'
@@ -1764,7 +1965,7 @@ def main():
     st.title('Pinehurst Capital')
     st.subheader('Institutional Quant Auto-Trader')
     st.caption('Central Time (CST/CDT) • Fixed strategy • No broker orders')
-    st.info('Choose Stocks Intraday for short-term stock reference trades or Stocks (Swing) for the original paper account. Choose IBKR Live Futures for entitled streaming prices on the same machine as Gateway, Crypto Intraday for spot research, or Yahoo futures for delayed research. No broker orders.')
+    st.info('Choose Stocks Momentum (5–10% targets) for larger short-term breakouts, Stocks Intraday for the old scalp research, or Stocks (Swing) for the original paper account. Choose IBKR Live Futures for entitled streaming prices on the same machine as Gateway, Crypto Intraday for spot research, or Yahoo futures for delayed research. No broker orders.')
     with st.expander('Important: research, simulation and storage'):
         st.write('Stock trades are forward paper simulations, not live trades or a historical backtest. Futures record forward-only model reference trades, not actual or executable contract fills. Continuous prices can change at rollover; returns are unlevered price changes, not futures account returns. Crypto Intraday uses Kraken USD spot candles (not CME futures) and a separate reference ledger. It polls approximately every minute, evaluates completed five-minute candles only, and blocks stale prices. Automatic scanning works while an active Streamlit session requests scans; it is not unattended 24/7 trading. Keep this app private because the server database is shared across viewers. Community Cloud storage is not guaranteed to survive redeployment or restart; export your history regularly. Yahoo coverage and strategy profitability are not guaranteed.')
     # Older cached managers can survive a source reload. A new factory
@@ -1775,12 +1976,12 @@ def main():
     manager=scans_four_modes_v1(BROWSER_SCANS_CACHE_VERSION)
     if (getattr(manager,'cache_version',None)!=BROWSER_SCANS_CACHE_VERSION
             or set(getattr(manager,'status',{}))!=set(BROWSER_MODES)
-            or not hasattr(manager,'fast_path') or not hasattr(manager,'crypto_path') or not hasattr(manager,'stock_fast_path')):
+            or not hasattr(manager,'fast_path') or not hasattr(manager,'crypto_path') or not hasattr(manager,'stock_fast_path') or not hasattr(manager,'breakout_path')):
         scans_four_modes_v1.clear()
         manager=scans_four_modes_v1(BROWSER_SCANS_CACHE_VERSION)
     # A widget from the previous release can also hold the obsolete Futures label.
     if st.session_state.get('web_mode') not in (*BROWSER_MODES,IB_MODE):
-        st.session_state['web_mode']='Futures Swing' if st.session_state.get('web_mode')=='Futures' else 'Stocks'
+        st.session_state['web_mode']='Futures Swing' if st.session_state.get('web_mode')=='Futures' else BREAK_MODE
     mode=st.radio('Asset class',list(BROWSER_MODES)+[IB_MODE],horizontal=True,key='web_mode',format_func=lambda m:'Futures Intraday (Yahoo Research)' if m=='Futures Intraday' else 'Stocks (Swing)' if m=='Stocks' else m)
     if mode==IB_MODE:
         show_ib_live(st)
@@ -1789,7 +1990,7 @@ def main():
     def dashboard():
         auto=st.checkbox('Continue scanning automatically while this page is open',value=True,key='web_auto_'+mode)
         status,active=manager.snapshot(mode)
-        combined=False if mode==STOCK_FAST_MODE else st.checkbox('Also scan stock swing and crypto together',value=False,key='web_combined_'+mode)
+        combined=False if mode in (STOCK_FAST_MODE,BREAK_MODE) else st.checkbox('Also scan stock swing and crypto together',value=False,key='web_combined_'+mode)
         manual=st.button('Start Scan',type='primary',disabled=active==mode,key='web_start_'+mode)
         if manual:
             st.session_state['web_armed_'+mode]=True
@@ -1797,11 +1998,11 @@ def main():
         armed=st.session_state.get('web_armed_'+mode,False)
         if auto and armed and not manual:
             manager.request(mode,automatic=True)
-        if combined and armed and (auto or manual) and mode!=STOCK_FAST_MODE:
+        if combined and armed and (auto or manual) and mode not in (STOCK_FAST_MODE,BREAK_MODE):
             for other in ('Stocks','Crypto Intraday (Spot)'):
                 if other!=mode:
                     manager.request(other,automatic=True)
-        if combined and armed and mode!=STOCK_FAST_MODE:
+        if combined and armed and mode not in (STOCK_FAST_MODE,BREAK_MODE):
             for other in ('Stocks','Crypto Intraday (Spot)'):
                 if other!=mode:
                     report,_=manager.snapshot(other)
@@ -1815,7 +2016,8 @@ def main():
         if active and active!=mode: st.caption(f'Other scanner active: {active}. Yahoo scans are serialized; Kraken runs independently.')
         if status['finished']: st.caption('Last scan finished: '+ct_display(status['finished']))
         try:
-            if mode=='Stocks': show_stocks(st,manager.stock_path)
+            if mode==BREAK_MODE: show_breakout(st,manager.breakout_path)
+            elif mode=='Stocks': show_stocks(st,manager.stock_path)
             elif mode==STOCK_FAST_MODE: show_fast_futures(st,manager.stock_fast_path,stock_fast=True)
             elif mode=='Crypto Intraday (Spot)': show_fast_futures(st,manager.crypto_path,spot=True)
             elif mode=='Futures Intraday': show_fast_futures(st,manager.fast_path)
