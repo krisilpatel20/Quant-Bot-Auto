@@ -1597,14 +1597,19 @@ def breakout_record(symbol,raw,now):
     atr=float(tr.ewm(alpha=1/14,adjust=False).mean().iloc[-1]); stop_pct=max(BR.min_stop,2*atr/px,.55*rng)
     target_pct=max(BR.min_target,BR.reward_risk*stop_pct,1.4*rng)
     base.update(rvol=round(rvol,2),session_return=round(change*100,2),impulse=round(impulse*100,2),daily_range=round(rng*100,2),adv=round(adv),score=round(25*min(rvol,4)+1000*impulse+250*change,2),stop=px*(1-stop_pct),target=px*(1+min(target_pct,BR.max_target)))
-    if px<BR.min_price or adv<BR.min_adv: return dict(base,reason='Below price or dollar-volume requirement')
-    if rng<BR.min_daily_range: return dict(base,reason='Recent daily range too small for large-move strategy')
-    if rvol<BR.min_rvol: return dict(base,reason='Relative volume below 1.4×')
-    if impulse<BR.min_impulse: return dict(base,reason='Recent momentum below 1.2%')
-    if trigger is None or px<trigger or px/trigger-1>.04: return dict(base,reason='No recent breakout or price too extended above breakout')
-    if not px>e8.iloc[-1]>e21.iloc[-1] or e8.iloc[-1]<=e8.iloc[-2]: return dict(base,reason='Trend not confirmed')
-    if stop_pct>BR.max_stop or BR.max_target<BR.reward_risk*stop_pct: return dict(base,reason='Volatility requires excessive stop distance')
-    if utc(now)>=ss[2]-pd.Timedelta(minutes=30): return dict(base,reason='No new entries during final 30 minutes of session')
+    checks = [
+        (px>=BR.min_price and adv>=BR.min_adv,'Below price or dollar-volume requirement'),
+        (rng>=BR.min_daily_range,'Recent daily range too small for large-move strategy'),
+        (rvol>=BR.min_rvol,'Relative volume below 1.4×'),
+        (impulse>=BR.min_impulse,'Recent momentum below 1.2%'),
+        (trigger is not None and px>=trigger and px/trigger-1<=.04,'No recent breakout or price too extended above breakout'),
+        (px>e8.iloc[-1]>e21.iloc[-1] and e8.iloc[-1]>e8.iloc[-2],'Trend not confirmed'),
+        (stop_pct<=BR.max_stop and BR.max_target>=BR.reward_risk*stop_pct,'Volatility requires excessive stop distance'),
+        (utc(now)<ss[2]-pd.Timedelta(minutes=30),'No new entries during final 30 minutes of session'),
+    ]
+    failed=[label for ok,label in checks if not ok]
+    base['failed_gates']=failed
+    if failed: return dict(base,reason=failed[0])
     return dict(base,status='SETUP',reason='Recent breakout + rising trend + abnormal volume; ranked by momentum and volume')
 
 def breakout_record_trades(c,snap):
@@ -1657,17 +1662,47 @@ def browser_breakout_scan(path=BR_DB,stock_path=DB_PATH):
         breakout_record_trades(c,snap); return fast_summary(snap)
     finally: c.close()
 
-def breakout_replay(raw,symbol,now):
-    d=breakout_clean(raw,now); c=fast_db(':memory:',BR_ID); tested=0; setups=0
-    try:
-        # Most recent five sessions, with earlier bars for warmup. No live journal writes.
-        days=sorted(set(d.index.tz_convert('America/New_York').date))[-5:]
+def breakout_market_replay(data,symbols,now,lookback=5,progress=None):
+    """Chronological, shared five-position reference replay. No live database writes."""
+    from collections import Counter, defaultdict
+    syms=list(dict.fromkeys(symbols))
+    # Calendar-defined window, consistent across all names even with missing data.
+    now=utc(now); local=pd.Timestamp(now.tz_convert('America/New_York').date())
+    end=CAL.date_to_session(local,direction='previous')
+    if end==local and now<CAL.session_open(end): end=CAL.previous_session(end)
+    dates=CAL.sessions_in_range(end-pd.Timedelta(days=45),end)[-int(lookback):]
+    allowed=set(t.date() for t in dates)
+    first=Counter(); all_failed=Counter(); timeline=defaultdict(list); per=[]; near=[]
+    tested=setups=0
+    for k,sym in enumerate(syms):
+        d=breakout_clean(data.get(sym),now); n=q=0; local_reasons=Counter(); move=None
         for i,dt in enumerate(d.index):
             t=dt+BR_BAR+pd.Timedelta(seconds=BR.observation_lag_seconds)
-            if dt.tz_convert('America/New_York').date() not in days or t>utc(now): continue
-            r=breakout_record(symbol,d.iloc[:i+1],t); tested+=1; setups+=int(r['status']=='SETUP'); breakout_record_trades(c,dict(observed=iso(t),records=[r]))
-        return dict(bars=tested,setups=setups,trades=rows(c,'SELECT * FROM trades ORDER BY id'))
+            if dt.tz_convert('America/New_York').date() not in allowed or t>now: continue
+            r=breakout_record(sym,d.iloc[:i+1],t); n+=1; tested+=1
+            if r['status']=='SETUP': q+=1; setups+=1
+            else:
+                reason=r['reason']; first[reason]+=1; local_reasons[reason]+=1
+                failed=r.get('failed_gates',[reason]); all_failed.update(failed)
+                if len(failed)==1 and 'score' in r:
+                    near.append(dict(symbol=sym,bar=r['bar'],price=r['price'],reason=reason,rvol=r.get('rvol'),impulse=r.get('impulse'),score=r['score']))
+            timeline[t].append(r)
+        w=d.loc[[x in allowed for x in d.index.tz_convert('America/New_York').date]] if len(d) else d
+        if len(w):
+            # Descriptive only: largest close-to-close run-up from an earlier close in this window.
+            move=float((w.close/w.close.cummin()-1).max()*100)
+        per.append(dict(symbol=sym,bars=n,setups=q,runup=round(move,2) if move is not None else None,reason=local_reasons.most_common(1)[0][0] if local_reasons else ('No data in replay window' if not n else '—')))
+        if progress: progress(k+1,len(syms))
+    c=fast_db(':memory:',BR_ID)
+    try:
+        for t,rs in sorted(timeline.items()):
+            breakout_record_trades(c,dict(observed=iso(t),records=rs))
+        trades=rows(c,'SELECT * FROM trades ORDER BY id')
     finally: c.close()
+    return dict(bars=tested,setups=setups,trades=trades,symbols=len(syms),covered=sum(x['bars']>0 for x in per),first_rejections=[dict(reason=k,count=v) for k,v in first.most_common()],all_rejections=[dict(reason=k,count=v) for k,v in all_failed.most_common()],per_symbol=per,near=sorted(near,key=lambda x:-x['score'])[:20],period=f'{dates[0].date()} to {dates[-1].date()}')
+
+def breakout_replay(raw,symbol,now):
+    return breakout_market_replay({symbol:raw},[symbol],now)
 
 def breakout_ledger(st,trades,key):
     records=[]
@@ -1692,21 +1727,40 @@ def show_breakout(st,path):
             with st.expander('Why candidates were rejected',expanded=not top): _table(st,counts['reasons'],mapping={'reason':'Reason','count':'Stocks'})
             with st.expander('All scanned stocks'): _table(st,data,mapping=mapping,time_columns=('bar',))
         else: st.info('Click Start Scan to evaluate the watchlist.')
-    with st.expander('Historical replay — last five trading sessions'):
-        st.caption('Single-stock historical reference replay with fixed rules and prior-bar data only. Never modifies forward ledger. Not a portfolio backtest.')
-        sym=st.text_input('Stock ticker',value='NVDA',key='breakout_replay_symbol').strip().upper()
-        if st.button('Run 5-session replay',key='breakout_replay'):
+    with st.expander('Historical replay — test multiple stocks',expanded=True):
+        st.caption('One shared five-position reference portfolio. Tests the existing fixed strategy using historical completed candles, with earlier warmup data. Does not alter the forward ledger. No account-level P&L or executable fills.')
+        scope=st.radio('Replay universe',['20 momentum stocks','Single stock'],horizontal=True,key='breakout_review_scope')
+        default='NVDA, AMD, TSLA, PLTR, MU, DELL, RDDT, SOFI, HOOD, RKLB, ASTS, IONQ, APP, ALAB, HIMS, CRWV, NBIS, APLD, SMR, CVNA'
+        raw=st.text_input('Stock tickers (comma separated)' if scope!='Single stock' else 'Stock ticker',value=default if scope!='Single stock' else 'NVDA',key='breakout_review_symbols_'+scope).upper()
+        syms=list(dict.fromkeys(x.strip() for x in raw.split(',') if x.strip()))
+        if scope=='Single stock': syms=syms[:1]
+        days=st.selectbox('Trading sessions',[5,10,15],index=0,key='breakout_review_days')
+        if st.button('Run historical replay',key='breakout_review_run'):
             try:
-                if not re.fullmatch(r'[A-Z]{1,5}(?:-[A-Z])?',sym): raise ValueError('Enter a valid US stock ticker')
-                with st.spinner('Downloading and replaying completed historical bars…'): result=breakout_replay(fetch([sym],'15m','1mo').get(sym),sym,utc())
-                st.session_state['breakout_replay_result']=(sym,result)
+                if not syms or len(syms)>30 or not all(re.fullmatch(r'[A-Z]{1,5}(?:-[A-Z])?',s) for s in syms): raise ValueError('Enter 1–30 valid US stock tickers')
+                with st.spinner('Downloading historical candles…'): data=fetch(syms,'15m','60d')
+                prog=st.progress(0,text='Evaluating historical candles…')
+                result=breakout_market_replay(data,syms,utc(),lookback=days,progress=lambda n,total:prog.progress(n/total,text=f'Evaluated {n}/{total} stocks'))
+                prog.empty(); st.session_state['breakout_review_result']=(tuple(syms),days,result)
             except Exception as exc: st.error('Replay unavailable: '+str(exc))
-        saved=st.session_state.get('breakout_replay_result')
-        if saved and saved[0]==sym:
-            result=saved[1]; st.caption(f"{result['bars']} bars tested; {result['setups']} setups; {len(result['trades'])} reference buys"); breakout_ledger(st,result['trades'],'stock_momentum_replay')
+        saved=st.session_state.get('breakout_review_result')
+        if saved and saved[:2]==(tuple(syms),days):
+            result=saved[2]; st.caption(f"{result['period']} | {result['covered']}/{result['symbols']} stocks with bars")
+            a,b,d=st.columns(3); a.metric('Bars tested',result['bars']); b.metric('Qualified setups',result['setups']); d.metric('Reference buys',len(result['trades']))
+            if not result['bars']: st.error('No usable historical candles. Check data availability; no strategy conclusion is possible.')
+            elif not result['setups']: st.warning('No qualifying setup in this sample. See failed gates and actual observed run-ups below. No thresholds were changed.')
+            elif not result['trades']: st.warning('Setups detected, but portfolio execution produced no reference entries.')
+            st.subheader('BUY / SELL replay ledger'); breakout_ledger(st,result['trades'],'stock_momentum_review_replay')
+            st.subheader('Why entries failed'); _table(st,result['first_rejections'],mapping={'reason':'First blocking condition','count':'Bars'})
+            with st.expander('All failed conditions (a bar can fail more than one)'):
+                _table(st,result['all_rejections'],mapping={'reason':'Failed condition','count':'Bars'})
+            st.subheader('Stock-by-stock results'); _table(st,result['per_symbol'],mapping={'symbol':'Ticker','bars':'Bars tested','setups':'Setups','runup':'Largest observed close run-up (%)','reason':'Most common rejection'})
+            st.caption('Run-up is a hindsight descriptive measure from an earlier close to a later close in this sample, not a tradable return or proof the model could capture the move. The watchlist is a current research sample, not a point-in-time historical universe.')
+            with st.expander('Near misses — only one condition failed'):
+                _table(st,result['near'],mapping={'symbol':'Ticker','bar':'Candle close (CT)','price':'Price','reason':'Blocked by','rvol':'Relative volume','impulse':'Momentum (%)','score':'Score'},time_columns=('bar',))
     with st.expander('Fixed strategy settings'): st.json(dataclasses.asdict(BR))
 
-BROWSER_SCANS_CACHE_VERSION = 'stock-momentum-v1'
+BROWSER_SCANS_CACHE_VERSION = 'stock-momentum-review-v2'
 BROWSER_MODES = (BREAK_MODE, 'Stocks', STOCK_FAST_MODE, 'Crypto Intraday (Spot)', 'Futures Intraday', 'Futures Swing')
 
 class BrowserScans:
