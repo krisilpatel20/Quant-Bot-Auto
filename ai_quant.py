@@ -462,7 +462,15 @@ def cycle(c,universe_file=None):
             if len(frames[sym]) and frames[sym].index[-1]==expected: features[sym]=assess(frames[sym])
         nav,cash,exp,complete=mark(c,frames,expected)
         bench=features.get('SPY'); session_open=s[1]; session_close=s[2]
-        allow_buy=bool(not rank_error and rm and rm['regime'] and complete and bench and bench['hour'] and bench['four'] and get(c,'paused')=='0' and session_open+pd.Timedelta(minutes=60)<=now<session_close-pd.Timedelta(minutes=45))
+        gate_reasons=[]
+        if rank_error or not rm: gate_reasons.append('Daily ranking unavailable: '+(rank_error or 'missing snapshot'))
+        elif not rm['regime']: gate_reasons.append('Daily SPY regime not bullish')
+        if get(c,'paused')!='0': gate_reasons.append('Simulated buys paused')
+        if not complete: gate_reasons.append('Held-position price unavailable')
+        if not bench: gate_reasons.append('SPY completed-bar data/warm-up unavailable')
+        elif not (bench['hour'] and bench['four']): gate_reasons.append('SPY 1H/4H trend not bullish')
+        if not session_open+pd.Timedelta(minutes=60)<=now<session_close-pd.Timedelta(minutes=45): gate_reasons.append('Outside strategy entry hours')
+        allow_buy=not gate_reasons
         # Simulated order was authorized before its scheduled opening. Do not use
         # the later bar's trend to decide whether its opening fill was profitable.
         fill_pending(c,frames,now,expected,get(c,'paused')=='0')
@@ -488,7 +496,7 @@ def cycle(c,universe_file=None):
         for x in shortlist:
             sym=x['symbol']; f=features.get(sym); m=metadata.get(sym,{}); sector=m.get('sector',''); status='WAIT'; reason=''
             if sym in occupied: status='HELD / PENDING'; reason='Already allocated'
-            elif not allow_buy or get(c,'paused')!='0': reason='Market/data/entry-pause gate'
+            elif not allow_buy or get(c,'paused')!='0': reason='; '.join(gate_reasons) or 'Risk circuit breaker paused entries'
             elif not f: reason='Missing fresh data or warmup'
             elif not m.get('eligible') or not m.get('earnings'): reason='Security type/sector/earnings calendar unavailable'
             elif (pd.Timestamp(m['earnings']).date()-now.tz_convert('America/New_York').date()).days<=3: reason='Earnings within 3 days'
@@ -505,9 +513,20 @@ def cycle(c,universe_file=None):
                     status='PAPER ORDER QUEUED'; reason=f'{qty} shares; next eligible bar open'; occupied.add(sym); reserved+=qty*worst; exposure[sector]=exposure.get(sector,0)+qty*worst
                     c.execute('INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?)',(sym,iso(expected),RULE_ID,'BUY',reason))
                 else: reason='Insufficient risk/cash capacity or duplicate order'
-            c.execute('INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?)',(sym,iso(expected),RULE_ID,status,reason))
-            c.execute('INSERT OR IGNORE INTO candidates VALUES(?,?,?,?,?,?,?)',(iso(expected),sym,x['rank'],x['score'],sector,status,reason))
-        put(c,'last_cycle',iso(now)); put(c,'last_bar',iso(expected)); put(c,'last_status','OK' if complete and not rank_error else 'DATA WARNING: '+(rank_error or 'Held quote stale')); put(c,'fresh_positions',int(complete))
+            # WAIT on an unavailable data feed is not a final decision. A timely retry
+            # may evaluate a bar for the first time; an actual recorded trade is immutable.
+            transient=bool(rank_error or not bench or not f or not complete)
+            if not transient or status!='WAIT':
+                c.execute('INSERT OR IGNORE INTO decisions VALUES(?,?,?,?,?)',(sym,iso(expected),RULE_ID,status,reason))
+            c.execute('INSERT INTO candidates VALUES(?,?,?,?,?,?,?) ON CONFLICT(bar,symbol) DO UPDATE SET sector=excluded.sector,status=excluded.status,reason=excluded.reason WHERE candidates.status=\'WAIT\'',(iso(expected),sym,x['rank'],x['score'],sector,status,reason))
+        missing=[sym for sym in symbols if not features.get(sym)]
+        diagnostics=dict(time=iso(now),expected_close=iso(expected+BAR),rank_error=rank_error,ranked=len(shortlist),assessed=sum(bool(features.get(x['symbol'])) for x in shortlist),gates=gate_reasons,missing=missing)
+        put(c,'web_stock_diagnostics',json.dumps(diagnostics))
+        put(c,'last_cycle',iso(now))
+        # Do not mark an unsuccessful data retrieval as a completed trading bar.
+        if not rank_error and rm and not missing and complete: put(c,'last_bar',iso(expected))
+        put(c,'last_status','OK' if complete and not rank_error and not missing else 'DATA WARNING: '+(rank_error or ('Missing assessments: '+', '.join(missing))))
+        put(c,'fresh_positions',int(complete))
     return f'Processed {iso(expected)}; {len(shortlist)} intraday candidates; {len(occupied)} allocated/pending; {get(c,"last_status")}'
 
 
@@ -913,7 +932,9 @@ def browser_stock_scan(path=DB_PATH):
             result='Stock market outside its decision window; research scan only, no orders processed'
         _report_progress('Preparing ranked technical setups')
         now=utc()
-        snap=stock_preview(c,now,fetch_missing=not active)
+        try: snap=stock_preview(c,now,fetch_missing=not active)
+        except RuntimeError as exc:
+            return f'{result}. DATA WARNING: {exc}'
         return f"{result}. {len(snap['selected'])} technical setups at observation time (not orders)."
     finally:
         c.close()
@@ -1070,11 +1091,64 @@ def browser_fast_scan(path=FAST_DB):
         return fast_summary(snap)
     finally: c.close()
 
-def show_fast_futures(st,path,spot=False):
-    c=fast_db(path,CRYPTO_ID if spot else FAST_ID)
-    prefix="crypto" if spot else "fast"
+def diagnostic_counts(data):
+    from collections import Counter
+    reasons=Counter(str(r.get('reason') or 'No reason returned') for r in data if r.get('action')!='BUY')
+    return dict(feed=sum(bool(r.get('feed_fresh',r.get('fresh'))) for r in data),usable=sum(bool(r.get('fresh')) for r in data),setups=sum(r.get('status')=='SETUP' for r in data),buys=sum(r.get('action')=='BUY' for r in data),reasons=[dict(reason=k,count=v) for k,v in reasons.most_common()])
+
+
+def replay_fast(raw, symbol, now, spot=False, hours=12):
+    """Single-market historical replay of the exact intraday strategy.
+    Hypothetical timely observation of historical closes; no live DB writes or orders.
+    """
+    d=fast_clean(raw,now)
+    if len(d)<FAST.min_history: raise ValueError('Not enough completed historical candles for replay')
+    c=fast_db(':memory:')
     try:
-        st.caption(('Kraken spot crypto (USD), not futures • 24/7 subject to feed availability' if spot else 'Yahoo continuous futures • Delayed feed may block entries')+' • 5-minute candles • Long only • Fixed rules • Reference trades, not IBKR orders')
+        cutoff=d.index[-1]+FAST_BAR-pd.Timedelta(hours=hours)
+        counts={}; setups=0; bars=0
+        for i,start in enumerate(d.index):
+            end=start+FAST_BAR
+            # Exclude any bar whose hypothetical observation time has not occurred.
+            t=end+pd.Timedelta(seconds=60)
+            if end<cutoff or t>utc(now) or i+1<FAST.min_history: continue
+            r=feed_record(symbol,symbol,'Replay',symbol,d.iloc[:i+1],t,'Historical replay',spot=spot)
+            setups+=int(r.get('status')=='SETUP'); bars+=1
+            snap=dict(observed=iso(t),records=[r]); fast_record(c,snap)
+            reason=r.get('reason',''); counts[reason]=counts.get(reason,0)+1
+        trades=rows(c,'SELECT * FROM trades ORDER BY id')
+        for r in trades:
+            r['status']='CLOSED' if r['exit_time'] else 'OPEN AT REPLAY END'
+            r['net']=round((r['exit_price']/r['entry_price']-1)*100-FAST.round_trip_cost_bps/100,4) if r['exit_time'] else None
+        return dict(bars=bars,setups=setups,trades=trades,counts=[dict(reason=k,count=v) for k,v in sorted(counts.items(),key=lambda x:-x[1])],start=iso(cutoff),end=iso(d.index[-1]+FAST_BAR))
+    finally: c.close()
+
+
+def show_replay(st,spot,prefix):
+    with st.expander('Test strategy on recent historical candles (separate replay)'):
+        st.caption('Uses existing fixed rules and recent completed market candles, one market at a time. Historical close-price references, not live fills or a portfolio backtest. Never changes the live ledger.')
+        options=[x[0] for x in CRYPTO_PAIRS] if spot else [x[0] for x in fut_PRODUCTS]
+        symbol=st.selectbox('Replay market',options,key=prefix+'_replay_symbol')
+        if st.button('Run 12-hour replay',key=prefix+'_replay_run'):
+            try:
+                with st.spinner('Downloading and replaying historical candles…'):
+                    raw=kraken_fetch(next(x[2] for x in CRYPTO_PAIRS if x[0]==symbol)) if spot else fut_fetch([symbol],'5m','5d').get(symbol)
+                    result=replay_fast(raw,symbol,utc(),spot=spot)
+                    st.session_state[prefix+'_replay_result']=(symbol,result)
+            except Exception as e: st.error('Replay unavailable: '+str(e))
+        saved=st.session_state.get(prefix+'_replay_result')
+        if saved and saved[0]==symbol:
+            r=saved[1]; st.caption(f"Historical window: {ct_display(r['start'])} – {ct_display(r['end'])}")
+            a,b,d=st.columns(3); a.metric('Bars tested',r['bars']); b.metric('Entry setups',r['setups']); d.metric('Historical reference buys',len(r['trades']))
+            _table(st,r['trades'],mapping={'symbol':'Ticker','status':'Status','entry_time':'Buy Time (CT)','entry_price':'Buy Price','exit_time':'Sell Time (CT)','exit_price':'Sell Price','net':'Estimated Net Price Return (%)','exit_reason':'Exit Reason'},time_columns=('entry_time','exit_time'))
+            _table(st,r['counts'],mapping={'reason':'Decision reason','count':'Bars'})
+
+
+def show_fast_futures(st,path,spot=False,ib_live=False):
+    c=fast_db(path,IB_ID if ib_live else CRYPTO_ID if spot else FAST_ID)
+    prefix='ibkr' if ib_live else 'crypto' if spot else 'fast'
+    try:
+        st.caption(('IBKR streaming dated futures • real-time entitlement required' if ib_live else 'Kraken spot crypto (USD), not futures • 24/7 subject to feed availability' if spot else 'Yahoo continuous futures • Delayed feed may block entries')+' • 5-minute candles • Long only • Fixed rules • Reference trades, not IBKR orders')
         ts=rows(c,'SELECT * FROM trades ORDER BY id DESC'); closed=[r for r in ts if r['exit_time']]; opened=[r for r in ts if not r['exit_time']]
         a,b,d=st.columns(3); a.metric('Open positions',len(opened)); b.metric('Closed trades',len(closed)); d.metric('Net winning trades',f"{sum((r['exit_price']/r['entry_price']-1)>FAST.round_trip_cost_bps/10000 for r in closed)/len(closed):.0%}" if closed else '—')
         st.subheader('BUY / SELL Trade Ledger')
@@ -1082,23 +1156,34 @@ def show_fast_futures(st,path,spot=False):
             r['status']='CLOSED' if r['exit_time'] else 'OPEN'; r['gross']=round((r['exit_price']/r['entry_price']-1)*100,4) if r['exit_time'] else None; r['net']=round(r['gross']-FAST.round_trip_cost_bps/100,4) if r['gross'] is not None else None
         mapping={'symbol':'Ticker','status':'Status','entry_time':'Buy Date & Time (CT)','entry_price':'Buy Price','target':'Target Price','stop':'Stop Reference','exit_time':'Sell Date & Time (CT)','exit_price':'Sell Price','gross':'Price Return (%)','net':'Estimated Net (%)','exit_reason':'Exit Reason'}
         ledger=_table(st,ts,mapping=mapping,time_columns=('entry_time','exit_time'))
-        if not ledger.empty: st.download_button('Download trade ledger',ledger.to_csv(index=False),('crypto_spot_ledger_CT.csv' if spot else 'intraday_futures_ledger_CT.csv'),key=prefix+'_ledger_dl')
+        if not ledger.empty: st.download_button('Download trade ledger',ledger.to_csv(index=False),('ibkr_futures_reference_ledger_CT.csv' if ib_live else 'crypto_spot_ledger_CT.csv' if spot else 'intraday_futures_ledger_CT.csv'),key=prefix+'_ledger_dl')
         st.caption('Prices are observed completed-candle references, not executable fills. Net % subtracts an illustrative 0.10% round-trip cost (actual fees/spreads can be higher); no leverage, multiplier, margin or account P&L. Stops/targets are checked only on fresh scans; gaps can exceed stops and delays can exceed the holding limit.')
         row=c.execute('SELECT payload FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
-        if not row: st.info('Click Start Scan. New positions require a fresh qualified setup.'); return
+        if not row:
+            st.info('Click Start Scan. New positions require a fresh qualified setup.')
+            if not ib_live: show_replay(st,spot,prefix)
+            return
         snap=json.loads(row[0]); data=snap['records']; active=[r for r in data if r.get('fresh')]; candidates=sorted([r for r in active if r['status']=='SETUP'],key=lambda r:-r['score'])[:10]
         st.caption('Last scan: '+ct_display(snap['observed'])+f' | {sum(r.get("feed_fresh",r.get("fresh",False)) for r in data)}/{len(data)} symbols with fresh prices')
         if spot: st.caption('Public Kraken spot feed; polls about once per minute while this page is active. No live CME futures prices or orders.')
         if not any(r.get('feed_fresh',r.get('fresh',False)) for r in data):
-            st.warning('No usable fresh prices. Entries are blocked; this does not mean the market has no opportunities. '+('Check public exchange connectivity and feed errors below.' if spot else 'Yahoo may be delayed or the exchange closed. Use Crypto Intraday for separate spot research; futures require a timely futures feed.'))
+            st.warning('No usable fresh prices. Entries are blocked; this does not mean the market has no opportunities. '+('Check public exchange connectivity and feed errors below.' if spot else 'Check Gateway login, data permissions, live tick age and market hours.' if ib_live else 'Yahoo may be delayed or the exchange closed. Use Crypto Intraday for separate spot research; futures require a timely futures feed.'))
         if utc()-utc(snap['observed'])>pd.Timedelta(minutes=FAST.max_age_minutes): st.warning('Scan is stale. Re-scan for current signals.')
+        st.subheader('Why trades are or are not opening')
+        counts=diagnostic_counts(data)
+        g1,g2,g3,g4=st.columns(4)
+        g1.metric('Fresh feed',counts['feed']); g2.metric('Usable prices',counts['usable']); g3.metric('Qualified setups',counts['setups']); g4.metric('New BUYs',counts['buys'])
+        with st.expander('All rejection reasons',expanded=not counts['buys'] and not counts['setups']):
+            _table(st,counts['reasons'],mapping={'reason':'Reason','count':'Markets'})
         st.subheader('Top intraday opportunities')
         cols={'symbol':'Ticker','name':'Market','price':'Price','bar':'Candle Closed (CT)','age_minutes':'Feed Age (min)','feed_status':'Data Status','action':'Action','reason':'Reason'}
+        if ib_live: cols.update(contract='Contract',expiry='Expiration',live_last='Live Last',quote_age_seconds='Live Tick Age (sec)')
         if candidates: _table(st,candidates,mapping=cols,time_columns=('bar',))
         else: st.info('No qualified entry on this scan. The model does not force trades.')
         st.subheader('Market signals')
         cat=st.selectbox('Category',['All']+sorted({r['category'] for r in data}),key=prefix+'_cat')
         _table(st,[r for r in data if cat=='All' or r['category']==cat],mapping=cols,time_columns=('bar',))
+        if not ib_live: show_replay(st,spot,prefix)
         with st.expander('Fixed intraday rules'): st.json(dataclasses.asdict(FAST))
     finally: c.close()
 
@@ -1138,7 +1223,9 @@ def feed_record(symbol,name,cat,family,raw,now,source,spot=False,error=None):
     record=dict(symbol=symbol,name=name,category=cat,family=family,source=source)
     if error:
         return dict(record,status='NO DATA',reason='Feed error: '+str(error)[:180],fresh=False,feed_fresh=False,feed_status='ERROR',age_minutes=None)
-    f=fast_features(raw,now,spot=spot)
+    try: f=fast_features(raw,now,spot=spot)
+    except Exception as exc:
+        return dict(record,status='NO DATA',reason=f'Invalid candle data: {type(exc).__name__}: {str(exc)[:160]}',fresh=False,feed_fresh=False,feed_status='ERROR',age_minutes=None)
     age=(utc(now)-utc(f['bar'])).total_seconds()/60 if f.get('bar') else None
     fresh=age is not None and FAST.observation_lag_seconds/60<=age<=FAST.max_age_minutes
     return dict(record,**f,feed_fresh=fresh,age_minutes=round(age,2) if age is not None else None,feed_status='FRESH' if fresh else 'DELAYED / CLOSED' if age is not None else 'NO DATA')
@@ -1149,14 +1236,18 @@ def fast_summary(snap):
     return f"{count}/{len(records)} fresh prices | {sum(r['status']=='SETUP' for r in records)} setups | {actions.count('BUY')} buys | {actions.count('SELL')} sells"+(' | DATA UNAVAILABLE — no fresh market prices' if not count else '')
 
 def browser_crypto_scan(path=CRYPTO_DB):
-    # Requests are deliberately sequential; no private account or trading API.
+    # Bounded parallel public requests; no private account or trading API.
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     c=fast_db(path,CRYPTO_ID)
     try:
         records=[]; data={}; errors={}
-        for i,(symbol,name,pair) in enumerate(CRYPTO_PAIRS):
-            _report_progress(f'Kraken public spot feed: {i+1}/{len(CRYPTO_PAIRS)} — {symbol}')
-            try: data[symbol]=kraken_fetch(pair)
-            except Exception as exc: errors[symbol]=f'{type(exc).__name__}: {exc}'
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jobs={pool.submit(kraken_fetch,pair):symbol for symbol,name,pair in CRYPTO_PAIRS}
+            for i,job in enumerate(as_completed(jobs),1):
+                symbol=jobs[job]
+                try: data[symbol]=job.result()
+                except Exception as exc: errors[symbol]=f'{type(exc).__name__}: {exc}'
+                _report_progress(f'Kraken public spot feed: {i}/{len(jobs)} completed — {symbol}')
         now=utc()
         for symbol,name,pair in CRYPTO_PAIRS:
             records.append(feed_record(symbol,name,'Crypto spot',symbol,data.get(symbol),now,'Kraken spot',spot=True,error=errors.get(symbol)))
@@ -1164,7 +1255,189 @@ def browser_crypto_scan(path=CRYPTO_DB):
         return fast_summary(snap)
     finally: c.close()
 
-BROWSER_SCANS_CACHE_VERSION = 'four-modes-crypto-2026-12-06-r1'
+# ===== IBKR streaming futures (separate contract-specific research ledger) =====
+# No order methods are invoked. Keep Gateway read-only and on loopback.
+import asyncio
+IB_MODE='Futures Intraday (IBKR Live)'
+IB_PRODUCTS=(
+    ('ES','CME','E-mini S&P 500','Equity indexes','sp500'),
+    ('NQ','CME','E-mini Nasdaq 100','Equity indexes','nasdaq'),
+    ('YM','CBOT','E-mini Dow','Equity indexes','dow'),
+    ('RTY','CME','E-mini Russell 2000','Equity indexes','russell'),
+    ('GC','COMEX','Gold','Metals','gold'),
+    ('SI','COMEX','Silver','Metals','silver'),
+    ('HG','COMEX','Copper','Metals','copper'),
+    ('CL','NYMEX','WTI Crude Oil','Energy','wti'),
+    ('NG','NYMEX','Natural Gas','Energy','natgas'),
+    ('BTC','CME','Bitcoin Futures','Crypto','bitcoin'),
+    ('ETH','CME','Ether Futures','Crypto','ether'),
+    ('ZC','CBOT','Corn','Agriculture','corn'),
+    ('ZW','CBOT','Wheat','Agriculture','wheat'),
+    ('ZS','CBOT','Soybeans','Agriculture','soybeans'),
+    ('6E','CME','Euro FX','Currencies','eur'),
+    ('6J','CME','Japanese Yen','Currencies','jpy'),
+    ('ZN','CBOT','10-Year Treasury','Interest rates','10y'),
+    ('ZB','CBOT','30-Year Treasury Bond','Interest rates','30y'),
+)
+IB_ID=hashlib.sha256(json.dumps(['IBKR-DATED-FUTURES-v1',dataclasses.asdict(FAST),IB_PRODUCTS],sort_keys=True).encode()).hexdigest()[:16]
+IB_DB=Path(os.getenv('PINEHURST_IBKR_FUTURES_DB',str(Path.home()/'.pinehurst_autotrader'/'ibkr_futures_reference_v1.sqlite3'))).expanduser()
+IB_QUOTE_MAX_SECONDS=90
+IB_HEARTBEAT_MAX_SECONDS=90
+IB_ROLL_GUARD_DAYS=7
+
+def ib_expiry(detail):
+    value=str(getattr(detail,'realExpirationDate','') or getattr(detail.contract,'lastTradeDateOrContractMonth',''))
+    try: return pd.to_datetime(value[:8],format='%Y%m%d').date() if len(value)>=8 and value[:8].isdigit() else None
+    except Exception: return None
+
+def ib_choose_contract(details,now):
+    cutoff=utc(now).tz_convert(CENTRAL).date()+pd.Timedelta(days=IB_ROLL_GUARD_DAYS)
+    eligible=[]
+    for d in details:
+        con=d.contract; exp=ib_expiry(d)
+        if con.secType=='FUT' and con.conId and exp is not None and exp>cutoff and con.localSymbol and con.currency=='USD':
+            eligible.append((exp,int(con.conId),d))
+    return min(eligible,key=lambda x:(x[0],x[1]))[2] if eligible else None
+
+def ib_bars_frame(bars):
+    records=[]
+    for b in list(bars):
+        try:
+            ts=utc(b.date)
+            records.append((ts,float(b.open),float(b.high),float(b.low),float(b.close),float(b.volume)))
+        except (TypeError,ValueError,OverflowError): continue
+    if not records: return pd.DataFrame(columns=fut_COLS)
+    return pd.DataFrame(records,columns=['time']+fut_COLS).set_index('time').sort_index()
+
+def ib_quote_record(ticker,received,now):
+    # Require a recent actual live last-price tick, not a cached close/bid or delayed tick.
+    try:
+        if int(ticker.marketDataType)!=1: return False,'IBKR reports delayed or frozen data',None
+        if received is None: return False,'Waiting for a live last-price tick; check entitlement/session',None
+        age=(utc(now)-utc(received)).total_seconds()
+        if age<0 or age>IB_QUOTE_MAX_SECONDS: return False,'Live last-price tick is stale or market is closed',round(age,1)
+        if not math.isfinite(float(ticker.last)) or float(ticker.last)<=0: return False,'Invalid last price',round(age,1)
+        return True,'Live quote received',round(age,1)
+    except Exception: return False,'No valid live quote',None
+
+def ib_stream_record(slot,now):
+    root,exchange,name,cat,family=slot['product']; detail=slot.get('detail'); symbol=slot.get('symbol',root)
+    record=dict(symbol=symbol,name=name,category=cat,family=family,source='IBKR streaming dated contract',contract=getattr(getattr(detail,'contract',None),'localSymbol',None),expiry=str(ib_expiry(detail)) if detail else None)
+    if slot.get('error'):
+        return dict(record,status='NO DATA',reason=slot['error'],fresh=False,feed_fresh=False,feed_status='ERROR',age_minutes=None)
+    ticker=slot['ticker']; ok,why,age=ib_quote_record(ticker,slot.get('last_live_tick'),now)
+    raw=ib_bars_frame(slot['bars']); r=feed_record(symbol,name,cat,family,raw,now,'IBKR streaming dated contract')
+    r.update(contract=record['contract'],expiry=record['expiry'],quote_age_seconds=age,live_last=float(ticker.last) if ok else None)
+    if not ok:
+        r.update(status='WAIT',reason=why,fresh=False,feed_fresh=False,feed_status='NO LIVE TICK')
+    elif not r.get('feed_fresh'):
+        r.update(fresh=False,feed_status='WAITING FOR COMPLETED BAR')
+    else:
+        r['feed_status']='LIVE / COMPLETED BAR'
+    # Stop new entries close to expiry without disabling exits for a held contract.
+    exp=ib_expiry(detail)
+    if exp and exp<=utc(now).tz_convert(CENTRAL).date()+pd.Timedelta(days=IB_ROLL_GUARD_DAYS) and r['status']=='SETUP':
+        r.update(status='WAIT',reason='Contract near expiration; no new entries. Restart to resolve next contract.')
+    return r
+
+class IBStreaming:
+    """Local-only IBKR connection. One event-loop thread, persistent read-only subscriptions.
+    Browser heartbeats keep the research session alive; never place broker orders.
+    """
+    def __init__(self,path=IB_DB):
+        self.path=Path(path); self.lock=threading.Lock(); self.thread=None; self.stop_flag=threading.Event(); self.touch_at=0.; self.state='Idle'; self.message='Connect to local IB Gateway (paper, port 4002).'; self.finished=None
+    def snapshot(self):
+        with self.lock: return dict(state=self.state,message=self.message,finished=self.finished,active=bool(self.thread and self.thread.is_alive()))
+    def report(self,state,message,finished=False):
+        with self.lock:
+            self.state=state; self.message=message
+            if finished: self.finished=iso(utc())
+    def touch(self):
+        with self.lock: self.touch_at=time.monotonic()
+    def alive(self):
+        with self.lock: return not self.stop_flag.is_set() and time.monotonic()-self.touch_at<IB_HEARTBEAT_MAX_SECONDS
+    def start(self,port):
+        if int(port) not in (4002,7497): raise ValueError('Only default paper API ports supported')
+        with self.lock:
+            if self.thread and self.thread.is_alive(): return False
+            self.touch_at=time.monotonic(); self.stop_flag.clear(); self.state='Connecting'; self.message='Connecting to local read-only paper API…'; self.finished=None
+            self.thread=threading.Thread(target=self._run,args=(int(port),),daemon=True,name='pinehurst-ibkr-live'); self.thread.start()
+        return True
+    def stop(self): self.stop_flag.set()
+    def _run(self,port):
+        try:
+            self.path.parent.mkdir(parents=True,exist_ok=True)
+            with FileLock(str(self.path.resolve())+'.worker.lock',timeout=0): asyncio.run(self._async_run(port))
+        except Exception as exc: self.report('Error',f'{type(exc).__name__}: {str(exc)[:350]}',True)
+    async def _async_run(self,port):
+        try: from ib_async import IB, Future, Contract
+        except ImportError as exc: raise RuntimeError('IBKR dependency missing. Run Start_Pinehurst.cmd from the download.') from exc
+        ib=IB(); slots=[]; c=None; fault=[]; contract_errors={}
+        def on_error(req_id,code,msg,contract):
+            if code in (1100,1101,1102,1300,2110): fault.append(f'IBKR connection changed ({code}); restart the feed to recover safely')
+            if code in (200,354,420,10167,10168,10186,10197,162) and getattr(contract,'conId',0): contract_errors[int(contract.conId)]=f'IBKR {code}: {str(msg)[:160]}'
+        ib.errorEvent+=on_error
+        try:
+            await ib.connectAsync('127.0.0.1',port,clientId=83,timeout=12,readonly=True)
+            ib.reqMarketDataType(1) # real-time only; never request delayed/frozen fallback
+            c=fast_db(self.path,IB_ID)
+            held=rows(c,'SELECT * FROM trades WHERE exit_time IS NULL')
+            held_by_root={p['symbol'].split(':')[0]:p for p in held}
+            for product in IB_PRODUCTS:
+                if not self.alive() or fault or not ib.isConnected(): break
+                root,exchange,name,cat,family=product
+                self.report('Connecting',f'Resolving and subscribing {root} ({len(slots)+1}/{len(IB_PRODUCTS)})')
+                slot=dict(product=product); slots.append(slot)
+                try:
+                    prior=held_by_root.get(root)
+                    # Held positions remain pinned to the identical contract on restart.
+                    query=Contract(conId=int(prior['symbol'].rsplit(':',1)[1]),secType='FUT',exchange=exchange,currency='USD') if prior else Future(symbol=root,exchange=exchange,currency='USD')
+                    details=await asyncio.wait_for(ib.reqContractDetailsAsync(query),timeout=15)
+                    detail=next((d for d in details if int(d.contract.conId)==int(query.conId) and d.contract.secType=='FUT'),None) if prior else ib_choose_contract(details,utc())
+                    if detail is None: raise ValueError('No eligible dated futures contract found')
+                    con=detail.contract; slot.update(detail=detail,symbol=f'{root}:{con.localSymbol}:{con.conId}')
+                    if prior and slot['symbol']!=prior['symbol']: raise ValueError('Held contract identity mismatch; no substitute allowed')
+                    ticker=ib.reqMktData(con,'',False,False); slot.update(ticker=ticker,last_live_tick=None)
+                    def tick_update(t,s=slot):
+                        try:
+                            if int(t.marketDataType)==1 and any(int(x.tickType)==4 and math.isfinite(float(x.price)) and float(x.price)>0 for x in t.ticks): s['last_live_tick']=utc()
+                            elif int(t.marketDataType)!=1 or any(int(x.tickType)==68 for x in t.ticks): s['last_live_tick']=None
+                        except Exception: s['last_live_tick']=None
+                    ticker.updateEvent+=tick_update
+                    bars=await ib.reqHistoricalDataAsync(con,endDateTime='',durationStr='5 D',barSizeSetting='5 mins',whatToShow='TRADES',useRTH=False,formatDate=2,keepUpToDate=True,timeout=25)
+                    slot['bars']=bars
+                    if not bars: raise ValueError('No historical warm-up bars returned; check subscription')
+                    if int(con.conId) in contract_errors: slot['error']=contract_errors[int(con.conId)]
+                except Exception as exc:
+                    slot['error']=f'{type(exc).__name__}: {str(exc)[:180]}'
+                await asyncio.sleep(.15)
+            if fault: raise RuntimeError(fault[-1])
+            if not self.alive(): self.report('Stopped','Feed stopped or browser heartbeat expired.',True); return
+            if not ib.isConnected(): raise RuntimeError('IBKR connection lost')
+            last_bucket=None
+            while self.alive():
+                if fault or not ib.isConnected(): raise RuntimeError(fault[-1] if fault else 'IBKR disconnected; new decisions blocked')
+                now=utc(); bucket=now.floor('30s')
+                if bucket!=last_bucket:
+                    last_bucket=bucket; records=[]
+                    for slot in slots:
+                        detail=slot.get('detail')
+                        if detail and int(detail.contract.conId) in contract_errors: slot['error']=contract_errors[int(detail.contract.conId)]
+                        try: records.append(ib_stream_record(slot,now))
+                        except Exception as exc:
+                            root,exchange,name,cat,family=slot['product']; records.append(dict(symbol=slot.get('symbol',root),name=name,category=cat,family=family,status='NO DATA',reason=f'Feed error: {str(exc)[:150]}',fresh=False,feed_fresh=False,feed_status='ERROR'))
+                    snap=dict(observed=iso(now),records=records,source='IBKR live dated futures')
+                    fast_record(c,snap); msg=fast_summary(snap)
+                    self.report('No fresh data' if 'DATA UNAVAILABLE' in msg else 'Streaming',msg,True)
+                await asyncio.sleep(1)
+            self.report('Stopped','Feed stopped or browser heartbeat expired.',True)
+        finally:
+            if c is not None: c.close()
+            # Disconnect closes all market-data subscriptions even on exceptions.
+            if ib.isConnected(): ib.disconnect()
+
+
+BROWSER_SCANS_CACHE_VERSION = 'five-modes-diagnostics-2026-12-07-r2'
 BROWSER_MODES = ('Stocks', 'Crypto Intraday (Spot)', 'Futures Intraday', 'Futures Swing')
 
 class BrowserScans:
@@ -1174,11 +1447,11 @@ class BrowserScans:
     def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB, crypto_path=CRYPTO_DB):
         self.cache_version=BROWSER_SCANS_CACHE_VERSION
         self.stock_path=Path(stock_path); self.futures_path=Path(futures_path); self.fast_path=Path(fast_path); self.crypto_path=Path(crypto_path)
-        self.lock=threading.Lock(); self.active=None
+        self.lock=threading.Lock(); self.active=set()
         self.status={m:dict(state='Idle',message='Click Start Scan to load market data.',started=None,finished=None) for m in BROWSER_MODES}
         self.last_auto={}
     def snapshot(self,mode):
-        with self.lock: return dict(self.status[mode]),self.active
+        with self.lock: return dict(self.status[mode]),mode if mode in self.active else ', '.join(sorted(self.active)) or None
     def _progress(self,mode,msg):
         with self.lock: self.status[mode]['message']=msg
     def request(self, mode, automatic=False):
@@ -1188,17 +1461,25 @@ class BrowserScans:
         # five-/fifteen-minute futures buckets, or one minute for crypto spot.
         # Retry explicitly with Start Scan.
         if automatic and mode=='Stocks' and not stock_window(now): return False
-        key=iso(now.floor('1min')) if mode=='Crypto Intraday (Spot)' else iso(latest_bar(now)) if mode=='Stocks' and stock_window(now) else iso((now-pd.Timedelta(seconds=FAST.observation_lag_seconds)).floor('5min')) if mode=='Futures Intraday' else iso(now.floor('15min'))
+        # Crypto and futures retry on minute buckets, not just once per five-minute candle.
+        # The ledger's per-bar decision key prevents repeated trades on a candle.
+        # Stocks retry an incomplete scan every three minutes; full successful bars remain locked.
+        key=iso(now.floor('3min' if mode=='Stocks' else '1min' if mode in ('Crypto Intraday (Spot)','Futures Intraday') else '15min'))
         with self.lock:
-            if self.active is not None: return False
+            if mode in self.active: return False
+            # Keep Yahoo scans serialized to avoid overloading its shared endpoint;
+            # the independent Kraken scanner can run at the same time.
+            if mode!='Crypto Intraday (Spot)' and any(x!='Crypto Intraday (Spot)' for x in self.active): return False
             if automatic and self.last_auto.get(mode)==key: return False
-            self.last_auto[mode]=key; self.active=mode
+            if automatic and mode=='Stocks' and self.status[mode]['state']=='Complete' and self.status[mode].get('finished') and utc(self.status[mode]['finished'])>=latest_bar(now)+BAR+pd.Timedelta(seconds=R.lag_seconds) and 'DATA WARNING' not in self.status[mode]['message'] and 'too late' not in self.status[mode]['message']:
+                return False
+            self.last_auto[mode]=key; self.active.add(mode)
             self.status[mode]=dict(state='Scanning',message='Starting data retrieval…',started=iso(now),finished=None)
         thread=threading.Thread(target=self._run,args=(mode,),daemon=True,name='pinehurst-'+mode.lower())
         try: thread.start()
         except Exception as exc:
             with self.lock:
-                self.active=None; self.status[mode].update(state='Error',message=str(exc),finished=iso(utc()))
+                self.active.discard(mode); self.status[mode].update(state='Error',message=str(exc),finished=iso(utc()))
             return False
         return True
     def _run(self,mode):
@@ -1217,7 +1498,7 @@ class BrowserScans:
         finally:
             _progress_local.callback=None
             with self.lock:
-                self.status[mode].update(state=state,message=message,finished=iso(utc())); self.active=None
+                self.status[mode].update(state=state,message=message,finished=iso(utc())); self.active.discard(mode)
 
 # ===== Simple Central Time dashboard =====
 CENTRAL = 'America/Chicago'
@@ -1283,6 +1564,20 @@ def show_stocks(st,path):
         a.metric('Paper account value',f'${n[0]["equity"]:,.2f}' if n else f'${cash:,.2f}' if not p else 'Unmarked')
         b.metric('Cash',f'${cash:,.2f}'); d.metric('Open positions',f'{len(p)}/{R.max_positions}'); e.metric('New entries','PAUSED' if get(c,'paused')=='1' else 'Enabled')
         if n: st.caption('Last valuation: '+ct_display(n[0]['time']))
+        pending=c.execute("SELECT count(*) FROM orders WHERE status='PENDING'").fetchone()[0]
+        if pending: st.info(f'{pending} paper order(s) queued; fills require the next scheduled completed bar.')
+        diag=get(c,'web_stock_diagnostics')
+        if diag:
+            info=json.loads(diag)
+            st.caption(f"Last decision check: {ct_display(info['time'])} | {info['assessed']}/{info['ranked']} ranked stocks with usable technical data")
+            if info['gates']: st.warning('Entry blocked: '+'; '.join(info['gates']))
+            if info['missing']: st.caption('Missing/stale technical data: '+', '.join(info['missing']))
+        last_event=c.execute("SELECT detail,time FROM events WHERE kind='RANK_ERROR' ORDER BY id DESC LIMIT 1").fetchone()
+        if last_event and (not diag or json.loads(diag).get('rank_error')): st.warning('Ranking error: '+last_event['detail'])
+        latest_candidate=c.execute('SELECT max(bar) FROM candidates').fetchone()[0]
+        if latest_candidate:
+            reasons=rows(c,'SELECT reason,COUNT(*) AS count FROM candidates WHERE bar=? GROUP BY reason ORDER BY count DESC',(latest_candidate,))
+            with st.expander('Why stock trades were blocked'): _table(st,reasons,mapping={'reason':'Reason','count':'Stocks'})
         if get(c,'paused')=='1':
             if st.button('Enable simulated buys',key='web_stock_enable'):
                 pause(c,False); st.rerun()
@@ -1362,13 +1657,42 @@ def show_futures(st,path):
         with st.expander('Fixed futures research rules'): st.json(dataclasses.asdict(fut_R))
     finally: c.close()
 
+def show_ib_live(st):
+    st.subheader('IBKR Live Futures — read-only research')
+    st.info('Run this mode on the same computer as IB Gateway or TWS. Streamlit Community Cloud cannot reach your PC via localhost. Use the included Windows launcher. No broker orders are sent.')
+    st.caption(f'{len(IB_PRODUCTS)} major markets • actual dated contracts • live quote verification • fixed 5-minute entry/exit rules • separate Central Time reference ledger')
+    if Path.home().as_posix().startswith('/home/appuser'):
+        st.warning('Cloud host detected. A Gateway on your Windows PC is not reachable from this page. Open the local launcher/dashboard for IBKR prices.')
+    @st.cache_resource(show_spinner=False)
+    def ib_stream_manager_v1(): return IBStreaming()
+    stream=ib_stream_manager_v1()
+    @st.fragment(run_every='5s')
+    def panel():
+        stream.touch()
+        state=stream.snapshot()
+        port=st.selectbox('Paper API connection',[4002,7497],format_func=lambda p:'IB Gateway (4002)' if p==4002 else 'Trader Workstation (7497)',disabled=state['active'],key='ib_paper_port')
+        a,b=st.columns(2)
+        if a.button('Connect & Start Scan',type='primary',disabled=state['active']): stream.start(port)
+        if b.button('Stop IBKR feed',disabled=not state['active']): stream.stop()
+        state=stream.snapshot()
+        if state['state']=='Error': st.error(state['message'])
+        elif state['state']=='No fresh data': st.warning(state['message'])
+        elif state['state']=='Streaming': st.success(state['message'])
+        else: st.info(state['message'])
+        if state['finished']: st.caption('Last update: '+ct_display(state['finished']))
+        if not state['active']: st.warning('Feed is not connected. Existing ledger is historical only; no new decisions.')
+        try: show_fast_futures(st,stream.path,ib_live=True)
+        except Exception as exc: st.error('Ledger unavailable: '+str(exc))
+    panel()
+
+
 def main():
     import streamlit as st
     st.set_page_config(page_title='Pinehurst Capital | Quant Research',layout='wide')
     st.title('Pinehurst Capital')
     st.subheader('Institutional Quant Auto-Trader')
     st.caption('Central Time (CST/CDT) • Fixed strategy • No broker orders')
-    st.info('Choose Crypto Intraday (Spot) for weekend/day-night crypto research, or Futures Intraday for exchange-listed futures. Click Start Scan. No terminal required.')
+    st.info('Choose IBKR Live Futures for entitled streaming prices on the same machine as Gateway, Crypto Intraday for spot research, or Yahoo futures for delayed research. No broker orders.')
     with st.expander('Important: research, simulation and storage'):
         st.write('Stock trades are forward paper simulations, not live trades or a historical backtest. Futures record forward-only model reference trades, not actual or executable contract fills. Continuous prices can change at rollover; returns are unlevered price changes, not futures account returns. Crypto Intraday uses Kraken USD spot candles (not CME futures) and a separate reference ledger. It polls approximately every minute, evaluates completed five-minute candles only, and blocks stale prices. Automatic scanning works while an active Streamlit session requests scans; it is not unattended 24/7 trading. Keep this app private because the server database is shared across viewers. Community Cloud storage is not guaranteed to survive redeployment or restart; export your history regularly. Yahoo coverage and strategy profitability are not guaranteed.')
     # Older cached managers can survive a source reload. A new factory
@@ -1383,26 +1707,40 @@ def main():
         scans_four_modes_v1.clear()
         manager=scans_four_modes_v1(BROWSER_SCANS_CACHE_VERSION)
     # A widget from the previous release can also hold the obsolete Futures label.
-    if st.session_state.get('web_mode') not in BROWSER_MODES:
+    if st.session_state.get('web_mode') not in (*BROWSER_MODES,IB_MODE):
         st.session_state['web_mode']='Futures Swing' if st.session_state.get('web_mode')=='Futures' else 'Stocks'
-    mode=st.radio('Asset class',list(BROWSER_MODES),horizontal=True,key='web_mode')
+    mode=st.radio('Asset class',list(BROWSER_MODES)+[IB_MODE],horizontal=True,key='web_mode',format_func=lambda m:'Futures Intraday (Yahoo Research)' if m=='Futures Intraday' else m)
+    if mode==IB_MODE:
+        show_ib_live(st)
+        return
     @st.fragment(run_every='5s')
     def dashboard():
         auto=st.checkbox('Continue scanning automatically while this page is open',value=True,key='web_auto_'+mode)
         status,active=manager.snapshot(mode)
-        manual=st.button('Start Scan',type='primary',disabled=active is not None,key='web_start_'+mode)
+        combined=st.checkbox('Also scan Stocks and Crypto together',value=False,key='web_combined_'+mode)
+        manual=st.button('Start Scan',type='primary',disabled=active==mode,key='web_start_'+mode)
         if manual:
             st.session_state['web_armed_'+mode]=True
             manager.request(mode)
-        elif auto and st.session_state.get('web_armed_'+mode,False):
+        armed=st.session_state.get('web_armed_'+mode,False)
+        if auto and armed and not manual:
             manager.request(mode,automatic=True)
+        if combined and armed and (auto or manual):
+            for other in ('Stocks','Crypto Intraday (Spot)'):
+                if other!=mode:
+                    manager.request(other,automatic=True)
+        if combined and armed:
+            for other in ('Stocks','Crypto Intraday (Spot)'):
+                if other!=mode:
+                    report,_=manager.snapshot(other)
+                    st.caption(f"{other}: {report['state']} — {ct_text(report['message'])}")
         status,active=manager.snapshot(mode)
         if status['state']=='Scanning': st.info('Scanning — '+ct_text(status['message']))
         elif status['state']=='Error': st.error('Scan failed — '+ct_text(status['message']))
         elif status['state']=='No fresh data': st.warning(ct_text(status['message']))
         elif status['state']=='Complete': st.success(ct_text(status['message']))
         else: st.caption(ct_text(status['message']))
-        if active and active!=mode: st.caption(f'{active} scan is running; the server processes one scan at a time.')
+        if active and active!=mode: st.caption(f'Other scanner active: {active}. Yahoo scans are serialized; Kraken runs independently.')
         if status['finished']: st.caption('Last scan finished: '+ct_display(status['finished']))
         try:
             if mode=='Stocks': show_stocks(st,manager.stock_path)
