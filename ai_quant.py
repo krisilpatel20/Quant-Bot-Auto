@@ -1031,7 +1031,7 @@ def fast_features(raw,t,spot=False):
     if target_dist/px<=FAST.round_trip_cost_bps/10000: return dict(base,status='WAIT',reason='Target too small for cost assumption')
     return dict(base,status='SETUP',reason='Bullish 15m trend and two rising 5m candles')
 
-def fast_record(c,snap):
+def fast_record(c,snap,entry_allowed=True,force_exit=False,category_cap=None):
     # One transaction, monotonic decision bars. Do not synthesize historical trades.
     now=utc(snap['observed']); bysym={r['symbol']:r for r in snap['records']}; fresh=set(); actions={}; reasons={}
     c.execute('BEGIN IMMEDIATE')
@@ -1051,6 +1051,7 @@ def fast_record(c,snap):
             reason=None
             if price<=p['stop']: reason='Protective stop (observed close)'
             elif price>=p['target']: reason='Profit target reached (observed close)'
+            elif force_exit: reason='Stock session closing / prior-session position (observed close)'
             elif age>=FAST.max_hold_minutes: reason='Time exit: 60-minute holding limit reached'
             elif age>=FAST.min_normal_hold_minutes and r.get('weak'): reason='Short-term trend weakened'
             if reason:
@@ -1058,11 +1059,11 @@ def fast_record(c,snap):
                 actions[s]='SELL'; reasons[s]=reason; exited.add(p['family'])
         held=rows(c,'SELECT * FROM trades WHERE exit_time IS NULL'); families={p['family'] for p in held}; cats={}
         for p in held: cats[p['category']]=cats.get(p['category'],0)+1
-        ranked=sorted((r for r in snap['records'] if r['symbol'] in fresh and r['status']=='SETUP'),key=lambda r:(-r['score'],r['symbol']))
+        ranked=sorted((r for r in snap['records'] if entry_allowed and r['symbol'] in fresh and r['status']=='SETUP'),key=lambda r:(-r['score'],r['symbol']))
         for r in ranked:
             s=r['symbol']; family=r['family']; cat=r['category']
             if family in families|exited: reasons.setdefault(s,'Market already held or exited this scan'); continue
-            if len(families)>=FAST.max_positions or cats.get(cat,0)>=FAST.max_category: reasons[s]='Position or category limit reached'; continue
+            if len(families)>=FAST.max_positions or cats.get(cat,0)>=(FAST.max_category if category_cap is None else category_cap): reasons[s]='Position or category limit reached'; continue
             prev=c.execute('SELECT max(exit_bar) FROM trades WHERE family=?',(family,)).fetchone()[0]
             if prev and utc(r['bar'])-utc(prev)<pd.Timedelta(minutes=FAST.cooldown_minutes): reasons[s]='10-minute cooldown'; continue
             c.execute('INSERT INTO trades(symbol,family,category,entry_time,entry_bar,entry_price,stop,target,entry_reason) VALUES(?,?,?,?,?,?,?,?,?)',(s,family,cat,now.isoformat(),r['bar'],r['price'],r['stop'],r['target'],r['reason']))
@@ -1144,11 +1145,11 @@ def show_replay(st,spot,prefix):
             _table(st,r['counts'],mapping={'reason':'Decision reason','count':'Bars'})
 
 
-def show_fast_futures(st,path,spot=False,ib_live=False):
-    c=fast_db(path,IB_ID if ib_live else CRYPTO_ID if spot else FAST_ID)
-    prefix='ibkr' if ib_live else 'crypto' if spot else 'fast'
+def show_fast_futures(st,path,spot=False,ib_live=False,stock_fast=False):
+    c=fast_db(path,STOCK_FAST_ID if stock_fast else IB_ID if ib_live else CRYPTO_ID if spot else FAST_ID)
+    prefix='stock_fast' if stock_fast else 'ibkr' if ib_live else 'crypto' if spot else 'fast'
     try:
-        st.caption(('IBKR streaming dated futures • real-time entitlement required' if ib_live else 'Kraken spot crypto (USD), not futures • 24/7 subject to feed availability' if spot else 'Yahoo continuous futures • Delayed feed may block entries')+' • 5-minute candles • Long only • Fixed rules • Reference trades, not IBKR orders')
+        st.caption(('US stocks intraday • Yahoo data • no SPY regime gate • separate reference ledger' if stock_fast else 'IBKR streaming dated futures • real-time entitlement required' if ib_live else 'Kraken spot crypto (USD), not futures • 24/7 subject to feed availability' if spot else 'Yahoo continuous futures • Delayed feed may block entries')+' • 5-minute candles • Long only • Fixed rules • Reference trades, not IBKR orders')
         ts=rows(c,'SELECT * FROM trades ORDER BY id DESC'); closed=[r for r in ts if r['exit_time']]; opened=[r for r in ts if not r['exit_time']]
         a,b,d=st.columns(3); a.metric('Open positions',len(opened)); b.metric('Closed trades',len(closed)); d.metric('Net winning trades',f"{sum((r['exit_price']/r['entry_price']-1)>FAST.round_trip_cost_bps/10000 for r in closed)/len(closed):.0%}" if closed else '—')
         st.subheader('BUY / SELL Trade Ledger')
@@ -1156,18 +1157,20 @@ def show_fast_futures(st,path,spot=False,ib_live=False):
             r['status']='CLOSED' if r['exit_time'] else 'OPEN'; r['gross']=round((r['exit_price']/r['entry_price']-1)*100,4) if r['exit_time'] else None; r['net']=round(r['gross']-FAST.round_trip_cost_bps/100,4) if r['gross'] is not None else None
         mapping={'symbol':'Ticker','status':'Status','entry_time':'Buy Date & Time (CT)','entry_price':'Buy Price','target':'Target Price','stop':'Stop Reference','exit_time':'Sell Date & Time (CT)','exit_price':'Sell Price','gross':'Price Return (%)','net':'Estimated Net (%)','exit_reason':'Exit Reason'}
         ledger=_table(st,ts,mapping=mapping,time_columns=('entry_time','exit_time'))
-        if not ledger.empty: st.download_button('Download trade ledger',ledger.to_csv(index=False),('ibkr_futures_reference_ledger_CT.csv' if ib_live else 'crypto_spot_ledger_CT.csv' if spot else 'intraday_futures_ledger_CT.csv'),key=prefix+'_ledger_dl')
-        st.caption('Prices are observed completed-candle references, not executable fills. Net % subtracts an illustrative 0.10% round-trip cost (actual fees/spreads can be higher); no leverage, multiplier, margin or account P&L. Stops/targets are checked only on fresh scans; gaps can exceed stops and delays can exceed the holding limit.')
+        if not ledger.empty: st.download_button('Download trade ledger',ledger.to_csv(index=False),('stock_intraday_reference_ledger_CT.csv' if stock_fast else 'ibkr_futures_reference_ledger_CT.csv' if ib_live else 'crypto_spot_ledger_CT.csv' if spot else 'intraday_futures_ledger_CT.csv'),key=prefix+'_ledger_dl')
+        st.caption('Prices are observed completed-candle references, not executable fills. Net % subtracts an illustrative 0.10% round-trip cost (actual fees/spreads can be higher); no funded account P&L. Stops/targets are checked only on fresh scans; gaps can exceed stops and delays can exceed the holding limit.')
         row=c.execute('SELECT payload FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
         if not row:
             st.info('Click Start Scan. New positions require a fresh qualified setup.')
-            if not ib_live: show_replay(st,spot,prefix)
+            if not ib_live and not stock_fast: show_replay(st,spot,prefix)
             return
-        snap=json.loads(row[0]); data=snap['records']; active=[r for r in data if r.get('fresh')]; candidates=sorted([r for r in active if r['status']=='SETUP'],key=lambda r:-r['score'])[:10]
+        snap=json.loads(row[0]); data=snap['records'];
+        if stock_fast: st.caption(snap.get('source','')); st.caption('Regular US market hours only. Up to five simultaneous reference positions; not a funded portfolio simulation. No SPY market-wide entry gate or portfolio-level sector sizing. New entries from 30 minutes after open until one hour before close.')
+        active=[r for r in data if r.get('fresh')]; candidates=sorted([r for r in active if r['status']=='SETUP'],key=lambda r:-r['score'])[:10]
         st.caption('Last scan: '+ct_display(snap['observed'])+f' | {sum(r.get("feed_fresh",r.get("fresh",False)) for r in data)}/{len(data)} symbols with fresh prices')
         if spot: st.caption('Public Kraken spot feed; polls about once per minute while this page is active. No live CME futures prices or orders.')
         if not any(r.get('feed_fresh',r.get('fresh',False)) for r in data):
-            st.warning('No usable fresh prices. Entries are blocked; this does not mean the market has no opportunities. '+('Check public exchange connectivity and feed errors below.' if spot else 'Check Gateway login, data permissions, live tick age and market hours.' if ib_live else 'Yahoo may be delayed or the exchange closed. Use Crypto Intraday for separate spot research; futures require a timely futures feed.'))
+            st.warning('No usable fresh prices. Entries are blocked; this does not mean the market has no opportunities. '+('Check public exchange connectivity and feed errors below.' if spot else 'Check US regular-session hours and Yahoo feed freshness.' if stock_fast else 'Check Gateway login, data permissions, live tick age and market hours.' if ib_live else 'Yahoo may be delayed or the exchange closed. Use Crypto Intraday for separate spot research; futures require a timely futures feed.'))
         if utc()-utc(snap['observed'])>pd.Timedelta(minutes=FAST.max_age_minutes): st.warning('Scan is stale. Re-scan for current signals.')
         st.subheader('Why trades are or are not opening')
         counts=diagnostic_counts(data)
@@ -1181,9 +1184,9 @@ def show_fast_futures(st,path,spot=False,ib_live=False):
         if candidates: _table(st,candidates,mapping=cols,time_columns=('bar',))
         else: st.info('No qualified entry on this scan. The model does not force trades.')
         st.subheader('Market signals')
-        cat=st.selectbox('Category',['All']+sorted({r['category'] for r in data}),key=prefix+'_cat')
+        cat='All' if stock_fast else st.selectbox('Category',['All']+sorted({r['category'] for r in data}),key=prefix+'_cat')
         _table(st,[r for r in data if cat=='All' or r['category']==cat],mapping=cols,time_columns=('bar',))
-        if not ib_live: show_replay(st,spot,prefix)
+        if not ib_live and not stock_fast: show_replay(st,spot,prefix)
         with st.expander('Fixed intraday rules'): st.json(dataclasses.asdict(FAST))
     finally: c.close()
 
@@ -1437,14 +1440,80 @@ class IBStreaming:
             if ib.isConnected(): ib.disconnect()
 
 
-BROWSER_SCANS_CACHE_VERSION = 'five-modes-diagnostics-2026-12-07-r2'
-BROWSER_MODES = ('Stocks', 'Crypto Intraday (Spot)', 'Futures Intraday', 'Futures Swing')
+
+# ===== Independent stock intraday reference strategy =====
+STOCK_FAST_MODE = 'Stocks Intraday'
+# Explicit initial watchlist when no complete broad ranking is present. Not an exhaustive exchange scan.
+STOCK_FAST_SEED = tuple(dict.fromkeys("AAPL MSFT NVDA AMZN GOOGL GOOG META TSLA AMD AVGO ORCL CRM PLTR MU DELL INTC QCOM ARM AMAT LRCX KLAC ASML TSM SMCI ANET PANW CRWD NOW NET SNOW DDOG SHOP UBER ABNB RBLX HOOD COIN MSTR JPM BAC WFC C GS MS V MA AXP SCHW BLK XOM CVX COP SLB OXY VLO MPC PSX CAT DE GE RTX LMT BA HON UPS FDX WMT COST TGT HD LOW ROST TJX MCD SBUX NKE DIS NFLX CMCSA T VZ TMUS UNH JNJ MRK PFE ABBV LLY AMGN GILD TMO DHR BSX ISRG CVS FCX NUE NEM LIN PG KO PEP PM".split()))
+STOCK_FAST_ID = hashlib.sha256(json.dumps(['STOCK-INTRADAY-REFERENCE-1.0',dataclasses.asdict(FAST),STOCK_FAST_SEED,100,30,60,10],sort_keys=True).encode()).hexdigest()[:16]
+STOCK_FAST_DB = Path(os.getenv('PINEHURST_STOCK_INTRADAY_DB',str(Path.home()/'.pinehurst_autotrader'/'stock_intraday_reference_v1.sqlite3'))).expanduser()
+
+def stock_fast_universe(stock_path,now):
+    day=str(previous_complete_day(now).date())
+    if Path(stock_path).exists():
+        with contextlib.closing(sqlite3.connect(str(stock_path),timeout=10)) as old:
+            if old.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ranks'").fetchone():
+                rec=old.execute('SELECT symbol FROM ranks WHERE day=? AND adv>=? AND price>=? ORDER BY adv DESC,symbol LIMIT 100',(day,R.min_dollar_volume,R.min_price)).fetchall()
+                if rec: return [x[0] for x in rec],f'Current broad-market ranking: {len(rec)} most liquid eligible stocks (not swing-score filtered)'
+    return list(STOCK_FAST_SEED[:100]),f'Initial liquid-stock watchlist: {len(STOCK_FAST_SEED[:100])} names; run Stocks (Swing) to build the broader daily ranking'
+
+def stock_fast_session_frame(raw,now):
+    d=fast_clean(raw,now)
+    if d.empty: return d
+    keep=[]
+    for _,g in d.groupby(d.index.tz_convert('America/New_York').date):
+        ss=session(g.index[0])
+        if ss: keep.append(g.loc[(g.index>=ss[1])&(g.index+FAST_BAR<=ss[2])])
+    return pd.concat(keep).sort_index() if keep else d.iloc[:0]
+
+def stock_fast_record(sym,raw,now,entry_allowed):
+    d=stock_fast_session_frame(raw,now)
+    r=feed_record(sym,sym,'US stock',sym,d,now,'Yahoo US equities',spot=True)
+    # A prior-session last bar is never a new entry even if observed near a boundary.
+    ss=session(now)
+    if not ss or not r.get('bar') or not ss[1]<utc(r['bar'])<=ss[2]:
+        r.update(fresh=False,feed_fresh=False,status='STALE / CLOSED',feed_status='CLOSED / STALE',reason='No current regular-session completed candle')
+    if r.get('status')=='SETUP':
+        # Completed full prior sessions only; no reliance on same-day incomplete volume.
+        totals=(d.close*d.volume).groupby(d.index.tz_convert('America/New_York').date).sum()
+        prior=totals[totals.index<utc(now).tz_convert('America/New_York').date()]
+        if r['price']<R.min_price or len(prior)<2 or float(prior.median())<R.min_dollar_volume:
+            r.update(status='WAIT',reason='Price or recent regular-session liquidity below entry requirement')
+        elif not entry_allowed:
+            r.update(status='WAIT',reason='Outside intraday stock entry window')
+    return r
+
+def browser_stock_fast_scan(path=STOCK_FAST_DB,stock_path=DB_PATH):
+    c=fast_db(path,STOCK_FAST_ID)
+    try:
+        start=utc(); ss=session(start)
+        if not ss or not ss[1]<=start<=ss[2]+pd.Timedelta(minutes=FAST.max_age_minutes):
+            return 'Stock regular session closed; no new trades. Open references require fresh prices to exit.'
+        syms,source=stock_fast_universe(stock_path,start)
+        held=rows(c,'SELECT symbol,entry_time FROM trades WHERE exit_time IS NULL')
+        syms=list(dict.fromkeys(syms+[r['symbol'] for r in held]))
+        _report_progress(f'Stock intraday: scanning {len(syms)} liquid candidates')
+        data=fetch(syms,'5m','5d'); now=utc(); current=session(now)
+        same=bool(current and current[0]==ss[0]); allow=bool(same and ss[1]+pd.Timedelta(minutes=30)<=now<ss[2]-pd.Timedelta(minutes=60))
+        overdue=any(utc(r['entry_time']).tz_convert('America/New_York').date()<now.tz_convert('America/New_York').date() for r in held)
+        force=bool(same and now>=ss[2]-pd.Timedelta(minutes=10)) or overdue
+        if overdue: allow=False
+        rec=[stock_fast_record(sym,data.get(sym),now,allow) for sym in syms]
+        # Reference positions only; no sector or correlation portfolio overlay.
+        snap=dict(observed=iso(now),records=rec,source=source)
+        fast_record(c,snap,entry_allowed=allow,force_exit=force,category_cap=FAST.max_positions)
+        return fast_summary(snap)
+    finally: c.close()
+
+BROWSER_SCANS_CACHE_VERSION = 'six-modes-stock-intraday-v1'
+BROWSER_MODES = ('Stocks', STOCK_FAST_MODE, 'Crypto Intraday (Spot)', 'Futures Intraday', 'Futures Swing')
 
 class BrowserScans:
     """One finite scan at a time per server. No unattended infinite worker loop.
     The browser fragment requests subsequent scans only while a session is active.
     """
-    def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB, crypto_path=CRYPTO_DB):
+    def __init__(self, stock_path=DB_PATH, futures_path=fut_DB, fast_path=FAST_DB, crypto_path=CRYPTO_DB, stock_fast_path=STOCK_FAST_DB):
+        self.stock_fast_path=Path(stock_fast_path)
         self.cache_version=BROWSER_SCANS_CACHE_VERSION
         self.stock_path=Path(stock_path); self.futures_path=Path(futures_path); self.fast_path=Path(fast_path); self.crypto_path=Path(crypto_path)
         self.lock=threading.Lock(); self.active=set()
@@ -1461,10 +1530,13 @@ class BrowserScans:
         # five-/fifteen-minute futures buckets, or one minute for crypto spot.
         # Retry explicitly with Start Scan.
         if automatic and mode=='Stocks' and not stock_window(now): return False
+        if automatic and mode==STOCK_FAST_MODE:
+            ss=session(now)
+            if not ss or not ss[1]<=now<=ss[2]+pd.Timedelta(minutes=FAST.max_age_minutes): return False
         # Crypto and futures retry on minute buckets, not just once per five-minute candle.
         # The ledger's per-bar decision key prevents repeated trades on a candle.
         # Stocks retry an incomplete scan every three minutes; full successful bars remain locked.
-        key=iso(now.floor('3min' if mode=='Stocks' else '1min' if mode in ('Crypto Intraday (Spot)','Futures Intraday') else '15min'))
+        key=iso(now.floor('3min' if mode=='Stocks' else '1min' if mode in ('Crypto Intraday (Spot)','Futures Intraday',STOCK_FAST_MODE) else '15min'))
         with self.lock:
             if mode in self.active: return False
             # Keep Yahoo scans serialized to avoid overloading its shared endpoint;
@@ -1484,12 +1556,12 @@ class BrowserScans:
         return True
     def _run(self,mode):
         _progress_local.callback=lambda msg:self._progress(mode,msg)
-        path=self.crypto_path if mode=='Crypto Intraday (Spot)' else self.stock_path if mode=='Stocks' else self.fast_path if mode=='Futures Intraday' else self.futures_path
+        path=self.stock_fast_path if mode==STOCK_FAST_MODE else self.crypto_path if mode=='Crypto Intraday (Spot)' else self.stock_path if mode=='Stocks' else self.fast_path if mode=='Futures Intraday' else self.futures_path
         state='Complete'; message='Scan complete'
         try:
             path.parent.mkdir(parents=True,exist_ok=True)
             with FileLock(str(path.resolve())+'.worker.lock',timeout=0):
-                message=browser_crypto_scan(path) if mode=='Crypto Intraday (Spot)' else browser_stock_scan(path) if mode=='Stocks' else browser_fast_scan(path) if mode=='Futures Intraday' else browser_futures_scan(path)
+                message=browser_stock_fast_scan(path,self.stock_path) if mode==STOCK_FAST_MODE else browser_crypto_scan(path) if mode=='Crypto Intraday (Spot)' else browser_stock_scan(path) if mode=='Stocks' else browser_fast_scan(path) if mode=='Futures Intraday' else browser_futures_scan(path)
                 if 'DATA UNAVAILABLE' in message: state='No fresh data'
         except Timeout:
             state='Error'; message='Another scanner has this database locked. Stop the other scan, or retry after it finishes.'
@@ -1692,7 +1764,7 @@ def main():
     st.title('Pinehurst Capital')
     st.subheader('Institutional Quant Auto-Trader')
     st.caption('Central Time (CST/CDT) • Fixed strategy • No broker orders')
-    st.info('Choose IBKR Live Futures for entitled streaming prices on the same machine as Gateway, Crypto Intraday for spot research, or Yahoo futures for delayed research. No broker orders.')
+    st.info('Choose Stocks Intraday for short-term stock reference trades or Stocks (Swing) for the original paper account. Choose IBKR Live Futures for entitled streaming prices on the same machine as Gateway, Crypto Intraday for spot research, or Yahoo futures for delayed research. No broker orders.')
     with st.expander('Important: research, simulation and storage'):
         st.write('Stock trades are forward paper simulations, not live trades or a historical backtest. Futures record forward-only model reference trades, not actual or executable contract fills. Continuous prices can change at rollover; returns are unlevered price changes, not futures account returns. Crypto Intraday uses Kraken USD spot candles (not CME futures) and a separate reference ledger. It polls approximately every minute, evaluates completed five-minute candles only, and blocks stale prices. Automatic scanning works while an active Streamlit session requests scans; it is not unattended 24/7 trading. Keep this app private because the server database is shared across viewers. Community Cloud storage is not guaranteed to survive redeployment or restart; export your history regularly. Yahoo coverage and strategy profitability are not guaranteed.')
     # Older cached managers can survive a source reload. A new factory
@@ -1703,13 +1775,13 @@ def main():
     manager=scans_four_modes_v1(BROWSER_SCANS_CACHE_VERSION)
     if (getattr(manager,'cache_version',None)!=BROWSER_SCANS_CACHE_VERSION
             or set(getattr(manager,'status',{}))!=set(BROWSER_MODES)
-            or not hasattr(manager,'fast_path') or not hasattr(manager,'crypto_path')):
+            or not hasattr(manager,'fast_path') or not hasattr(manager,'crypto_path') or not hasattr(manager,'stock_fast_path')):
         scans_four_modes_v1.clear()
         manager=scans_four_modes_v1(BROWSER_SCANS_CACHE_VERSION)
     # A widget from the previous release can also hold the obsolete Futures label.
     if st.session_state.get('web_mode') not in (*BROWSER_MODES,IB_MODE):
         st.session_state['web_mode']='Futures Swing' if st.session_state.get('web_mode')=='Futures' else 'Stocks'
-    mode=st.radio('Asset class',list(BROWSER_MODES)+[IB_MODE],horizontal=True,key='web_mode',format_func=lambda m:'Futures Intraday (Yahoo Research)' if m=='Futures Intraday' else m)
+    mode=st.radio('Asset class',list(BROWSER_MODES)+[IB_MODE],horizontal=True,key='web_mode',format_func=lambda m:'Futures Intraday (Yahoo Research)' if m=='Futures Intraday' else 'Stocks (Swing)' if m=='Stocks' else m)
     if mode==IB_MODE:
         show_ib_live(st)
         return
@@ -1717,7 +1789,7 @@ def main():
     def dashboard():
         auto=st.checkbox('Continue scanning automatically while this page is open',value=True,key='web_auto_'+mode)
         status,active=manager.snapshot(mode)
-        combined=st.checkbox('Also scan Stocks and Crypto together',value=False,key='web_combined_'+mode)
+        combined=False if mode==STOCK_FAST_MODE else st.checkbox('Also scan stock swing and crypto together',value=False,key='web_combined_'+mode)
         manual=st.button('Start Scan',type='primary',disabled=active==mode,key='web_start_'+mode)
         if manual:
             st.session_state['web_armed_'+mode]=True
@@ -1725,11 +1797,11 @@ def main():
         armed=st.session_state.get('web_armed_'+mode,False)
         if auto and armed and not manual:
             manager.request(mode,automatic=True)
-        if combined and armed and (auto or manual):
+        if combined and armed and (auto or manual) and mode!=STOCK_FAST_MODE:
             for other in ('Stocks','Crypto Intraday (Spot)'):
                 if other!=mode:
                     manager.request(other,automatic=True)
-        if combined and armed:
+        if combined and armed and mode!=STOCK_FAST_MODE:
             for other in ('Stocks','Crypto Intraday (Spot)'):
                 if other!=mode:
                     report,_=manager.snapshot(other)
@@ -1744,6 +1816,7 @@ def main():
         if status['finished']: st.caption('Last scan finished: '+ct_display(status['finished']))
         try:
             if mode=='Stocks': show_stocks(st,manager.stock_path)
+            elif mode==STOCK_FAST_MODE: show_fast_futures(st,manager.stock_fast_path,stock_fast=True)
             elif mode=='Crypto Intraday (Spot)': show_fast_futures(st,manager.crypto_path,spot=True)
             elif mode=='Futures Intraday': show_fast_futures(st,manager.fast_path)
             else: show_futures(st,manager.futures_path)
