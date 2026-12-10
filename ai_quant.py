@@ -1596,18 +1596,70 @@ def tx_read(c):
     try: yield; c.execute('COMMIT')
     except BaseException: c.execute('ROLLBACK'); raise
 
+def breakout_connection_hint(exc):
+    # Return only predefined, credential-free messages, never raw driver errors.
+    code = str(getattr(exc, 'sqlstate', '') or '')
+    msg = str(exc).lower()
+    if isinstance(exc, ImportError):
+        return 'Database driver missing. Add psycopg[binary]>=3.2,<4 to requirements.txt on GitHub and redeploy.'
+    if code == '28P01' or 'password authentication failed' in msg or 'invalid password' in msg:
+        return 'Password rejected. Use the Supabase project database password (not your Supabase login password), URL-encoded if necessary.'
+    if 'tenant or user not found' in msg or 'tenant not found' in msg or 'user not found' in msg or 'role does not exist' in msg:
+        return 'Pooler user or project not recognized. Copy the current Session pooler URI from Supabase Connect; verify the entire project reference and username.'
+    if code == '42501' or 'permission denied' in msg or 'insufficient privilege' in msg:
+        return 'Database permission denied. Verify the Session pooler uses the project database owner and has access to the private ledger schema.'
+    if 'could not translate host' in msg or 'name or service not known' in msg or 'name resolution' in msg or 'nodename nor servname' in msg:
+        return 'Database hostname cannot be resolved. Copy a fresh Session pooler URI from Supabase Connect.'
+    if 'timeout' in msg or 'timed out' in msg or 'connection refused' in msg or 'network is unreachable' in msg or 'no route to host' in msg or 'connection failed' in msg:
+        return 'Database connection failed or timed out. Check that the Supabase project is active, network access is allowed, and the Session pooler host and port are correct.'
+    if 'ssl' in msg or 'certificate' in msg or 'tls' in msg:
+        return 'SSL connection failed. Use the Supabase Session pooler URI; the app requires SSL.'
+    if 'invalid connection' in msg or 'invalid uri' in msg or 'invalid percent' in msg or 'invalid integer' in msg:
+        return 'Connection URI format is invalid. Copy the Session pooler URI and URL-encode the database password.'
+    if code == '53300' or 'too many connections' in msg or 'max client connections' in msg:
+        return 'Database connection limit reached. Close unused sessions or check Supabase pooler limits.'
+    return 'Database operation failed for an unclassified reason. Check the active Supabase project and its database/pooler logs. Existing ledger is protected.'
+
+
+def breakout_validate_dsn(dsn):
+    from urllib.parse import urlsplit, unquote
+    if not dsn:
+        raise MomentumStorageError('Database secret is missing.')
+    if any(x in unquote(dsn).upper() for x in ('YOUR-DATABASE-PASSWORD','YOUR-PASSWORD','YOUR_CONNECTION_URI','YOUR_ACTUAL_CONNECTION_STRING')):
+        raise MomentumStorageError('Replace the password placeholder in Streamlit Secrets with the real Supabase database password. Never share it in chat.')
+    try:
+        u=urlsplit(dsn)
+        port=u.port
+        password=unquote(u.password or '')
+        if u.scheme not in ('postgresql','postgres') or not u.hostname or not u.username or not u.path or u.path=='/':
+            raise ValueError()
+        if not password or 'YOUR-DATABASE-PASSWORD' in password.upper() or 'YOUR-PASSWORD' in password.upper() or 'YOUR_CONNECTION_URI' in dsn.upper() or 'YOUR_ACTUAL_CONNECTION_STRING' in dsn.upper():
+            raise MomentumStorageError('Replace the password placeholder in Streamlit Secrets with the real Supabase database password. Never share it in chat.')
+        if port is not None and not 1<=port<=65535: raise ValueError()
+    except MomentumStorageError: raise
+    except Exception:
+        raise MomentumStorageError('Connection URI format is invalid. Copy the full Session pooler URI from Supabase and URL-encode special characters in the password.') from None
+
+
 def breakout_remote_connect():
+    dsn=breakout_dsn()
+    breakout_validate_dsn(dsn)
     try:
         import psycopg
-        return psycopg.connect(breakout_dsn(),connect_timeout=8,sslmode='require')
+        return psycopg.connect(dsn,connect_timeout=8,sslmode='require')
     except Exception as exc:
-        raise MomentumStorageError('Permanent database unavailable. Verify Streamlit Secrets, database credentials and network. No temporary ledger will be used.') from None
+        raise MomentumStorageError(breakout_connection_hint(exc)) from None
+
 
 def breakout_remote_exists():
-    with breakout_remote_connect() as p:
-        exists=p.execute("SELECT to_regclass('pinehurst_momentum_private.ledger')").fetchone()[0]
-        if not exists: return False
-        return p.execute('SELECT 1 FROM pinehurst_momentum_private.ledger WHERE strategy=%s',(BR_ID,)).fetchone() is not None
+    try:
+        with breakout_remote_connect() as p:
+            exists=p.execute("SELECT to_regclass('pinehurst_momentum_private.ledger')").fetchone()[0]
+            if not exists: return False
+            return p.execute('SELECT 1 FROM pinehurst_momentum_private.ledger WHERE strategy=%s',(BR_ID,)).fetchone() is not None
+    except MomentumStorageError: raise
+    except Exception as exc:
+        raise MomentumStorageError(breakout_connection_hint(exc)) from None
 
 def breakout_initialize_remote(payload=None):
     # Explicit initialization or exact restoration, never overwrite another ledger.
@@ -1643,7 +1695,7 @@ def breakout_store(path,write=False):
                 finally: c.close()
         except MomentumStorageError: raise
         except Exception as exc:
-            raise MomentumStorageError('Permanent ledger operation failed. No local fallback; check the connection and retry.') from None
+            raise MomentumStorageError(breakout_connection_hint(exc)) from None
         return
     if breakout_cloud_host():
         if write: raise MomentumStorageError('Momentum entries and exits paused: permanent storage not configured. Existing ledger is read-only.')
@@ -2163,9 +2215,15 @@ def breakout_storage_panel(st,path):
                 # The dashboard and scanner each validate the journal on access.
                 st.caption('Momentum ledger: permanent storage connected.')
                 return True
-        except Exception:
-            st.error('Momentum database cannot be read or reconciled. Scanning is blocked; no empty ledger has been created.')
+        except MomentumStorageError as exc:
+            st.error('Momentum database connection: '+str(exc))
+            st.caption('Scanning is blocked; no empty ledger has been created.')
             return False
+        except Exception as exc:
+            st.error('Momentum database connection: '+breakout_connection_hint(exc))
+            st.caption('Scanning is blocked; no empty ledger has been created.')
+            return False
+        st.success('Permanent database connection successful.')
         st.warning('No permanent momentum ledger has been initialized. Restore the original history before starting a new journal.')
     else:
         st.error('Momentum trading paused: this cloud host has temporary storage. Set PINEHURST_MOMENTUM_DATABASE_URL in Streamlit Secrets. No new buys or sells until permanent storage is ready.')
