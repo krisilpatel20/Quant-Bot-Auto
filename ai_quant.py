@@ -1534,6 +1534,128 @@ BR_SEED = tuple(dict.fromkeys((*STOCK_FAST_SEED, *('ALAB APP AFRM UPST SOFI RDDT
 BR_ID = hashlib.sha256(json.dumps([dataclasses.asdict(BR),BR_SEED],sort_keys=True).encode()).hexdigest()[:16]
 BR_DB = Path(os.getenv('PINEHURST_STOCK_BREAKOUT_DB',str(Path.home()/'.pinehurst_autotrader'/'stock_breakout_reference_v1.sqlite3'))).expanduser()
 
+# Momentum ledger durability: cloud never writes a temporary replacement ledger.
+# Postgres holds an atomic, versioned logical SQLite snapshot; strategy SQL remains unchanged.
+BR_STORAGE_ENV = 'PINEHURST_MOMENTUM_DATABASE_URL'
+BR_TABLES = {'meta':('k','v'), 'snapshots':('id','observed','payload'),
+             'decisions':('symbol','bar','observed','action','reason'),
+             'trades':('id','symbol','family','category','entry_time','entry_bar','entry_price','stop','target','entry_reason','exit_time','exit_bar','exit_price','exit_reason')}
+
+class MomentumStorageError(RuntimeError): pass
+
+def breakout_cloud_host():
+    return Path.home().as_posix().startswith('/home/appuser') or bool(os.getenv('PINEHURST_REQUIRE_DURABLE_MOMENTUM'))
+
+def breakout_dsn(): return os.getenv(BR_STORAGE_ENV,'').strip()
+
+def breakout_check(c):
+    rule=c.execute("SELECT v FROM meta WHERE k='rule'").fetchone()
+    if not rule or rule[0]!=BR_ID: raise MomentumStorageError('Momentum strategy ID does not match the saved ledger.')
+    # Every closed position must have a complete sale and every entry a recorded BUY.
+    bad=c.execute("""SELECT COUNT(*) FROM trades t WHERE entry_price<=0 OR
+      (exit_time IS NULL AND (exit_bar IS NOT NULL OR exit_price IS NOT NULL OR exit_reason IS NOT NULL)) OR
+      (exit_time IS NOT NULL AND (exit_bar IS NULL OR exit_price IS NULL OR exit_price<=0 OR exit_reason IS NULL)) OR
+      NOT EXISTS(SELECT 1 FROM decisions d WHERE d.symbol=t.symbol AND d.bar=t.entry_bar AND d.action='BUY') OR
+      (t.exit_time IS NOT NULL AND NOT EXISTS(SELECT 1 FROM decisions d WHERE d.symbol=t.symbol AND d.bar=t.exit_bar AND d.action='SELL'))""").fetchone()[0]
+    orphan=c.execute("""SELECT COUNT(*) FROM decisions d WHERE (action='BUY' AND NOT EXISTS(SELECT 1 FROM trades t WHERE t.symbol=d.symbol AND t.entry_bar=d.bar)) OR (action='SELL' AND NOT EXISTS(SELECT 1 FROM trades t WHERE t.symbol=d.symbol AND t.exit_bar=d.bar))""").fetchone()[0]
+    if bad or orphan: raise MomentumStorageError('Trade audit mismatch. Ledger requires reconciliation; no new decisions permitted.')
+
+def breakout_pack(c):
+    breakout_check(c)
+    return dict(format='pinehurst-momentum-ledger-v1',rule_id=BR_ID,tables={k:rows(c,'SELECT '+','.join(v)+' FROM '+k) for k,v in BR_TABLES.items()})
+
+def breakout_unpack(payload):
+    if not isinstance(payload,dict) or payload.get('format')!='pinehurst-momentum-ledger-v1' or payload.get('rule_id')!=BR_ID or set(payload.get('tables',{}))!=set(BR_TABLES):
+        raise MomentumStorageError('Invalid or incompatible momentum backup.')
+    c=fast_db(':memory:',BR_ID)
+    try:
+        with tx(c):
+            c.execute('DELETE FROM meta')
+            for table,cols in BR_TABLES.items():
+                records=payload['tables'][table]
+                if not isinstance(records,list): raise MomentumStorageError('Invalid backup table.')
+                for r in records:
+                    if set(r)!=set(cols): raise MomentumStorageError('Invalid backup columns.')
+                c.executemany('INSERT INTO '+table+'('+','.join(cols)+') VALUES('+','.join('?' for _ in cols)+')', ([r[k] for k in cols] for r in records))
+            breakout_check(c)
+        return c
+    except BaseException:
+        c.close(); raise
+
+def breakout_read_local(path):
+    # Never create a file merely to inspect an existing history.
+    path=Path(path)
+    if not path.is_file(): return None
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=10)) as c:
+        c.row_factory=sqlite3.Row
+        with tx_read(c): return breakout_pack(c)
+
+@contextlib.contextmanager
+def tx_read(c):
+    c.execute('BEGIN')
+    try: yield; c.execute('COMMIT')
+    except BaseException: c.execute('ROLLBACK'); raise
+
+def breakout_remote_connect():
+    try:
+        import psycopg
+        return psycopg.connect(breakout_dsn(),connect_timeout=8,sslmode='require')
+    except Exception as exc:
+        raise MomentumStorageError('Permanent database unavailable. Verify Streamlit Secrets, database credentials and network. No temporary ledger will be used.') from None
+
+def breakout_remote_exists():
+    with breakout_remote_connect() as p:
+        exists=p.execute("SELECT to_regclass('pinehurst_momentum_private.ledger')").fetchone()[0]
+        if not exists: return False
+        return p.execute('SELECT 1 FROM pinehurst_momentum_private.ledger WHERE strategy=%s',(BR_ID,)).fetchone() is not None
+
+def breakout_initialize_remote(payload=None):
+    # Explicit initialization or exact restoration, never overwrite another ledger.
+    import uuid
+    if not breakout_dsn(): raise MomentumStorageError('Configure permanent database first.')
+    c=breakout_unpack(payload) if payload is not None else fast_db(':memory:',BR_ID)
+    try:
+        c.execute("INSERT OR IGNORE INTO meta VALUES ('ledger_identity',?)",(str(uuid.uuid4()),))
+        c.execute("INSERT OR IGNORE INTO meta VALUES ('ledger_created_utc',?)",(iso(utc()),))
+        packed=json.dumps(breakout_pack(c),allow_nan=False,separators=(',',':'))
+        with breakout_remote_connect() as p:
+            p.execute('CREATE SCHEMA IF NOT EXISTS pinehurst_momentum_private')
+            p.execute('REVOKE ALL ON SCHEMA pinehurst_momentum_private FROM PUBLIC')
+            p.execute('CREATE TABLE IF NOT EXISTS pinehurst_momentum_private.ledger(strategy text PRIMARY KEY, revision bigint NOT NULL, payload text NOT NULL)')
+            r=p.execute('INSERT INTO pinehurst_momentum_private.ledger(strategy,revision,payload) VALUES(%s,1,%s) ON CONFLICT DO NOTHING RETURNING revision',(BR_ID,packed)).fetchone()
+            if not r: raise MomentumStorageError('A permanent ledger already exists. Restore refused; existing history preserved.')
+    finally: c.close()
+
+@contextlib.contextmanager
+def breakout_store(path,write=False):
+    if breakout_dsn():
+        try:
+            with breakout_remote_connect() as p:
+                row=p.execute('SELECT revision,payload FROM pinehurst_momentum_private.ledger WHERE strategy=%s'+(' FOR UPDATE' if write else ''),(BR_ID,)).fetchone()
+                if not row: raise MomentumStorageError('Permanent ledger not initialized. Restore a backup or explicitly start a new ledger.')
+                c=breakout_unpack(json.loads(row[1]))
+                try:
+                    yield c
+                    if write:
+                        packed=json.dumps(breakout_pack(c),allow_nan=False,separators=(',',':'))
+                        updated=p.execute('UPDATE pinehurst_momentum_private.ledger SET revision=revision+1,payload=%s WHERE strategy=%s AND revision=%s',(packed,BR_ID,row[0])).rowcount
+                        if updated!=1: raise MomentumStorageError('Concurrent ledger update; retry scan.')
+                finally: c.close()
+        except MomentumStorageError: raise
+        except Exception as exc:
+            raise MomentumStorageError('Permanent ledger operation failed. No local fallback; check the connection and retry.') from None
+        return
+    if breakout_cloud_host():
+        if write: raise MomentumStorageError('Momentum entries and exits paused: permanent storage not configured. Existing ledger is read-only.')
+        payload=breakout_read_local(path)
+        if payload is None: raise MomentumStorageError('No saved local momentum ledger found. Configure permanent storage or restore a backup; history is unknown, not zero.')
+        c=breakout_unpack(payload)
+    else:
+        c=fast_db(path,BR_ID)
+    try:
+        breakout_check(c); yield c
+    finally: c.close()
+
 def breakout_universe(stock_path,now):
     # Use the existing broad-market liquidity/volatility snapshot if present,
     # independent of the swing ranking score or bullish market gate.
@@ -1639,7 +1761,8 @@ def breakout_record_trades(c,snap):
         held={p['symbol'] for p in rows(c,'SELECT symbol FROM trades WHERE exit_time IS NULL')}
         for r in sorted((r for s,r in rec.items() if s in fresh and r['status']=='SETUP'),key=lambda r:(-r['score'],r['symbol'])):
             s=r['symbol']
-            if s in held or s in exited: continue
+            if s in held: reasons[s]='Already open; existing position retained'; continue
+            if s in exited: continue
             if len(held)>=BR.max_positions: reasons[s]='Five-position limit reached'; continue
             prev=c.execute('SELECT max(exit_bar) FROM trades WHERE symbol=?',(s,)).fetchone()[0]
             if prev and utc(r['bar'])-utc(prev)<pd.Timedelta(minutes=60): reasons[s]='60-minute re-entry cooldown'; continue
@@ -1652,15 +1775,19 @@ def breakout_record_trades(c,snap):
     except BaseException: c.execute('ROLLBACK'); raise
 
 def browser_breakout_scan(path=BR_DB,stock_path=DB_PATH):
-    c=fast_db(path,BR_ID)
-    try:
-        start=utc(); ss=session(start)
-        if not ss or not ss[1]<=start<=ss[2]+pd.Timedelta(minutes=BR.max_age_minutes): return 'Regular stock market closed. Existing positions retained for next session.'
-        syms,source=breakout_universe(stock_path,start); held=[p['symbol'] for p in rows(c,'SELECT symbol FROM trades WHERE exit_time IS NULL')]
-        syms=list(dict.fromkeys(held+syms)); _report_progress(f'Momentum stocks: downloading {len(syms)} candidates')
-        data=fetch(syms,'15m','1mo'); now=utc(); rec=[breakout_record(s,data.get(s),now) for s in syms]; snap=dict(observed=iso(now),records=rec,source=source)
-        breakout_record_trades(c,snap); return fast_summary(snap)
-    finally: c.close()
+    if breakout_cloud_host() and not breakout_dsn(): raise MomentumStorageError('Configure permanent storage before scanning. No trades will be silently reset.')
+    start=utc(); ss=session(start)
+    if not ss or not ss[1]<=start<=ss[2]+pd.Timedelta(minutes=BR.max_age_minutes): return 'Regular stock market closed. Existing positions retained for next session.'
+    with breakout_store(path) as c:
+        held=[p['symbol'] for p in rows(c,'SELECT symbol FROM trades WHERE exit_time IS NULL')]
+    syms,source=breakout_universe(stock_path,start); syms=list(dict.fromkeys(held+syms)); _report_progress(f'Momentum stocks: downloading {len(syms)} candidates')
+    data=fetch(syms,'15m','1mo'); now=utc(); rec=[breakout_record(s,data.get(s),now) for s in syms]; snap=dict(observed=iso(now),records=rec,source=source)
+    with breakout_store(path,write=True) as c:
+        breakout_record_trades(c,snap)
+        breakout_check(c)
+        # Keep the full trade and decision journal; retain the last 30 bulky scan snapshots.
+        c.execute('DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY id DESC LIMIT 30)')
+    return fast_summary(snap)
 
 def breakout_market_replay(data,symbols,now,lookback=5,progress=None):
     """Chronological, shared five-position reference replay. No live database writes."""
@@ -1713,13 +1840,27 @@ def breakout_ledger(st,trades,key):
 
 def show_breakout(st,path):
     st.caption('Short-term stock momentum • 5–10% target, not a forecast • Hours to several sessions • No SPY veto • Fixed rules • Long only')
-    with contextlib.closing(fast_db(path,BR_ID)) as c:
-        trades=rows(c,'SELECT * FROM trades ORDER BY id DESC'); closed=[p for p in trades if p['exit_time']]; a,b,d=st.columns(3); a.metric('Open positions',len(trades)-len(closed)); b.metric('Closed trades',len(closed)); d.metric('Net winning trades',f"{sum(p['exit_price']/p['entry_price']-1>BR.cost_bps/10000 for p in closed)/len(closed):.0%}" if closed else '—')
-        st.subheader('BUY / SELL Trade Ledger'); breakout_ledger(st,trades,'stock_momentum')
+    with breakout_store(path) as c:
+        trades=rows(c,'SELECT * FROM trades ORDER BY id DESC'); closed=[p for p in trades if p['exit_time']]; a,b,d=st.columns(3); a.metric('Forward ledger — open',len(trades)-len(closed)); b.metric('Forward ledger — closed',len(closed)); d.metric('Net winning trades',f"{sum(p['exit_price']/p['entry_price']-1>BR.cost_bps/10000 for p in closed)/len(closed):.0%}" if closed else '—')
+        st.caption('Permanent database connected' if breakout_dsn() else 'Local ledger — not durable on Streamlit Cloud')
+        first=c.execute('SELECT min(entry_time) FROM trades').fetchone()[0]
+        if first: st.caption('Recorded history starts: '+ct_display(first))
+        st.subheader('Open positions — carried forward across sessions')
+        opened=[dict(p) for p in trades if not p['exit_time']]
+        snapshot=c.execute('SELECT payload FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
+        recent={r['symbol']:r for r in json.loads(snapshot[0])['records']} if snapshot else {}
+        for p in opened:
+            r=recent.get(p['symbol'],{}); p['last_price']=r.get('price'); p['last_bar']=r.get('bar')
+            p['monitor']='Fresh reference' if r.get('fresh') and r.get('bar') and utc()-utc(r['bar'])<=pd.Timedelta(minutes=BR.max_age_minutes) else 'Waiting for fresh data — still OPEN'
+        _table(st,opened,mapping={'symbol':'Ticker','entry_time':'Buy Date & Time (CT)','entry_price':'Buy Price','target':'Target','stop':'Initial Stop','last_price':'Last Observed Price','last_bar':'Price Candle (CT)','monitor':'Monitoring'},time_columns=('entry_time','last_bar'))
+        st.subheader('BUY / SELL Trade Ledger — all recorded positions'); breakout_ledger(st,trades,'stock_momentum')
+        st.caption(f'Audit: {len(trades)} recorded buys = {len(opened)} open + {len(closed)} recorded sells. No position is removed merely because its ranking changes.')
+        st.download_button('Download full momentum backup',json.dumps(breakout_pack(c),allow_nan=False),file_name='pinehurst_momentum_backup.json',mime='application/json',key='br_backup')
+        st.caption('If the app was offline, missed prices are not fabricated into historical fills. Protective exits are evaluated at the next fresh observation.')
         st.caption('Reference prices at observed 15-minute closes, not broker fills or a funded account. Estimated returns subtract 0.20% round-trip costs. Overnight gaps and data delays may exceed stops. Positions are retained overnight.')
         row=c.execute('SELECT payload FROM snapshots ORDER BY id DESC LIMIT 1').fetchone()
         if row:
-            snap=json.loads(row[0]); data=snap['records']; counts=diagnostic_counts(data); st.caption(snap['source']); st.caption('Last scan: '+ct_display(snap['observed'])); a,b,d,e=st.columns(4); a.metric('Fresh prices',counts['feed']); b.metric('Usable',counts['usable']); d.metric('Qualified setups',counts['setups']); e.metric('New buys',counts['buys'])
+            snap=json.loads(row[0]); data=snap['records']; counts=diagnostic_counts(data); st.caption(snap['source']); st.caption('Last scan: '+ct_display(snap['observed'])); a,b,d,e=st.columns(4); a.metric('Fresh prices',counts['feed']); b.metric('Usable',counts['usable']); d.metric('Qualified setups',counts['setups']); e.metric('New buys (last scan)',counts['buys'])
             if utc()-utc(snap['observed'])>pd.Timedelta(minutes=BR.max_age_minutes): st.warning('Snapshot is stale; not current recommendations.')
             mapping={'symbol':'Ticker','price':'Price','bar':'Candle Close (CT)','rvol':'Relative Volume (×)','session_return':'Session Change (%)','impulse':'Recent Momentum (%)','daily_range':'Typical Daily Range (%)','score':'Ranking Score','target':'Target','stop':'Initial Stop','action':'Action','reason':'Reason'}
             st.subheader('Top 10 momentum setups'); top=sorted([r for r in data if r['status']=='SETUP' and r.get('fresh')],key=lambda r:-r['score'])[:10]; _table(st,top,mapping=mapping,time_columns=('bar',))
@@ -1750,7 +1891,8 @@ def show_breakout(st,path):
             if not result['bars']: st.error('No usable historical candles. Check data availability; no strategy conclusion is possible.')
             elif not result['setups']: st.warning('No qualifying setup in this sample. See failed gates and actual observed run-ups below. No thresholds were changed.')
             elif not result['trades']: st.warning('Setups detected, but portfolio execution produced no reference entries.')
-            st.subheader('BUY / SELL replay ledger'); breakout_ledger(st,result['trades'],'stock_momentum_review_replay')
+            st.warning('Historical replay only — hypothetical positions, never part of the forward ledger. Open replay positions are not carried into live scans.')
+            st.subheader('Historical replay BUY / SELL ledger (hypothetical)'); breakout_ledger(st,result['trades'],'stock_momentum_review_replay')
             st.subheader('Why entries failed'); _table(st,result['first_rejections'],mapping={'reason':'First blocking condition','count':'Bars'})
             with st.expander('All failed conditions (a bar can fail more than one)'):
                 _table(st,result['all_rejections'],mapping={'reason':'Failed condition','count':'Bars'})
@@ -1760,7 +1902,7 @@ def show_breakout(st,path):
                 _table(st,result['near'],mapping={'symbol':'Ticker','bar':'Candle close (CT)','price':'Price','reason':'Blocked by','rvol':'Relative volume','impulse':'Momentum (%)','score':'Score'},time_columns=('bar',))
     with st.expander('Fixed strategy settings'): st.json(dataclasses.asdict(BR))
 
-BROWSER_SCANS_CACHE_VERSION = 'stock-momentum-review-v2'
+BROWSER_SCANS_CACHE_VERSION = 'stock-momentum-durable-v3'
 BROWSER_MODES = (BREAK_MODE, 'Stocks', STOCK_FAST_MODE, 'Crypto Intraday (Spot)', 'Futures Intraday', 'Futures Swing')
 
 class BrowserScans:
@@ -2013,8 +2155,53 @@ def show_ib_live(st):
     panel()
 
 
+def breakout_storage_panel(st,path):
+    if not breakout_cloud_host() and not breakout_dsn(): return True
+    if breakout_dsn():
+        try:
+            if breakout_remote_exists():
+                # The dashboard and scanner each validate the journal on access.
+                st.caption('Momentum ledger: permanent storage connected.')
+                return True
+        except Exception:
+            st.error('Momentum database cannot be read or reconciled. Scanning is blocked; no empty ledger has been created.')
+            return False
+        st.warning('No permanent momentum ledger has been initialized. Restore the original history before starting a new journal.')
+    else:
+        st.error('Momentum trading paused: this cloud host has temporary storage. Set PINEHURST_MOMENTUM_DATABASE_URL in Streamlit Secrets. No new buys or sells until permanent storage is ready.')
+    try: local=breakout_read_local(path)
+    except Exception:
+        local=None; st.error('Existing local ledger could not be reconciled; retain its original file for recovery.')
+    if local is not None:
+        n=len(local['tables']['trades']); closed=sum(bool(p['exit_time']) for p in local['tables']['trades'])
+        st.info(f'Local backup available: {n-closed} open, {closed} closed. Save this backup before rebooting.')
+        st.download_button('Download existing local ledger backup',json.dumps(local,allow_nan=False),file_name='pinehurst_momentum_backup.json',mime='application/json',key='br_local_backup')
+    if not breakout_dsn(): return False
+    with st.expander('Restore or initialize permanent ledger',expanded=True):
+        upload=st.file_uploader('Restore a previously downloaded full momentum JSON backup',type=['json'],key='br_restore')
+        if upload is not None and st.button('Restore this backup',key='br_restore_confirm'):
+            try:
+                breakout_initialize_remote(json.loads(upload.getvalue())); st.rerun()
+            except MomentumStorageError as exc: st.error(str(exc))
+            except Exception: st.error('Restore failed. Existing data has not been overwritten.')
+        if local is not None and st.button('Migrate existing local ledger',key='br_migrate'):
+            try: breakout_initialize_remote(local); st.rerun()
+            except MomentumStorageError as exc: st.error(str(exc))
+            except Exception: st.error('Migration failed. Existing data has not been overwritten.')
+        if st.checkbox('I understand a new ledger does not recover missing positions or past trades.',key='br_new_ack'):
+            if st.button('Explicitly start a NEW empty ledger',key='br_new'):
+                try: breakout_initialize_remote(); st.rerun()
+                except MomentumStorageError as exc: st.error(str(exc))
+                except Exception: st.error('Initialization failed. Existing data has not been overwritten.')
+    return False
+
 def main():
     import streamlit as st
+    try:
+        secret=st.secrets.get(BR_STORAGE_ENV,'')
+        if secret: os.environ[BR_STORAGE_ENV]=str(secret)
+    except (FileNotFoundError,KeyError): pass
+    except Exception: pass
     st.set_page_config(page_title='Pinehurst Capital | Quant Research',layout='wide')
     st.title('Pinehurst Capital')
     st.subheader('Institutional Quant Auto-Trader')
@@ -2042,6 +2229,11 @@ def main():
         return
     @st.fragment(run_every='5s')
     def dashboard():
+        if mode==BREAK_MODE and not breakout_storage_panel(st,manager.breakout_path):
+            if not breakout_dsn() and Path(manager.breakout_path).is_file():
+                try: show_breakout(st,manager.breakout_path)
+                except Exception: st.warning('Existing ledger unavailable; missing records are not treated as closed trades.')
+            return
         auto=st.checkbox('Continue scanning automatically while this page is open',value=True,key='web_auto_'+mode)
         status,active=manager.snapshot(mode)
         combined=False if mode in (STOCK_FAST_MODE,BREAK_MODE) else st.checkbox('Also scan stock swing and crypto together',value=False,key='web_combined_'+mode)
